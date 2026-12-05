@@ -111,6 +111,7 @@ class AssistantService(Listener):
         self._record_task: asyncio.Task | None = None
         self._timers: dict[str, asyncio.TimerHandle] = {}
         self._stopped = False
+        self._boot_retry_at = 0.0
         # 通话模式的常驻采集线程
         self._call_thread = None
         self._call_running = False
@@ -167,7 +168,36 @@ class AssistantService(Listener):
         self._loop = asyncio.get_running_loop()
         self._stopped = False
         try:
-            await self._boot()
+            try:
+                await self._boot()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                # 启动阶段炸了不该让整个进程静默退出：记一笔，交给下面的守望循环重试
+                _LOG.warning("启动阶段出错: %s", exc)
+                self._set_state(State.ERROR, f"启动出错: {exc}")
+
+            # _boot 只负责把链路搭起来（还可能要等绑定），真正的生命周期在这儿守着：
+            # 握手完成后的收包循环、唤醒词、重连定时器全靠事件循环继续转。
+            # 以前这里 _boot 一返回就直奔 finally 的 shutdown()，连接刚握上手就被
+            # 自己关掉（收包任务被静默 cancel），表现成「握手完就哑、进程还活着」。
+            while not self._stopped:
+                await asyncio.sleep(0.5)
+                # 启动失败、又没有任何重连或绑定轮询在跑：隔一阵从头再来一次
+                if (
+                    self.state is State.ERROR
+                    and not self._polling
+                    and "reconnect" not in self._timers
+                    and time.monotonic() >= self._boot_retry_at
+                ):
+                    _LOG.info("启动阶段失败，10 秒后重试")
+                    self._boot_retry_at = time.monotonic() + 10.0
+                    try:
+                        await self._boot()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        _LOG.warning("重试启动出错: %s", exc)
         finally:
             await self.shutdown()
 

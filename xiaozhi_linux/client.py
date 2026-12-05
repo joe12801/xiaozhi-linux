@@ -302,6 +302,7 @@ class XiaozhiClient:
     # ------------------------------------------------------------------ 关闭
 
     async def close(self) -> None:
+        _LOG.info("client 主动关闭")
         self._is_ready = False
         self._closed = True
         task, self._task = self._task, None

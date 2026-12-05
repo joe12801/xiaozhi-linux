@@ -16,6 +16,9 @@ config.json
 *.local.json
 .env
 
+# 本机运维脚本：里面硬编码了目标设备地址和 root 密码，绝不能进公开仓库
+scripts/ssh_proxy.py
+
 # 测试 / 临时产物
 .pytest_cache/
 .coverage

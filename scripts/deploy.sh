@@ -106,12 +106,30 @@ fi
 
 if [ -n "$CARD" ]; then
   ok "选定声卡 card $CARD"
-  IN_DEV="hw:$CARD,0"
-  OUT_DEV="hw:$CARD,0"
+  # 用 plughw 而不是 hw：很多廉价 USB 声卡（如 C-Media 08bb:2902）播放只支持
+  # 双声道、采集固定 44.1k。hw: 直通会直接报 "Channels count non available"，
+  # plughw 让 ALSA 插件自动做声道/采样率转换，后端就能一直按单声道 16k/24k 走。
+  IN_DEV="plughw:$CARD,0"
+  OUT_DEV="plughw:$CARD,0"
 else
   warn "没有可用声卡，配置留空（会跑 null 后端）"
   IN_DEV=""
   OUT_DEV=""
+fi
+
+# ───────────────────────── 4.5 排除 PulseAudio 抢占 ─────────────────────────
+# 很多发行版自带 pulseaudio，且会被 systemd 用户会话 socket 激活。它一启动就
+# 独占 /dev/snd/pcm*，arecord/aplay 全部 "Device or resource busy"。
+say "4.5 排除 PulseAudio 抢占声卡"
+if command -v pulseaudio >/dev/null || [ -e /etc/systemd/user/pulseaudio.service ]; then
+  systemctl --user mask pulseaudio.socket pulseaudio.service 2>/dev/null && \
+    ok "已屏蔽当前用户的 pulseaudio（socket + service）"
+  systemctl --global mask pulseaudio.socket 2>/dev/null && \
+    ok "已全局屏蔽 pulseaudio.socket"
+  pkill -x pulseaudio 2>/dev/null && ok "已停掉正在跑的 pulseaudio" || true
+  echo "    要用 PulseAudio 后端就别屏蔽，把配置里 audio_backend 改成 pulse 即可"
+else
+  ok "系统没有 pulseaudio，无需处理"
 fi
 
 # ───────────────────────── 5. 写配置 ─────────────────────────
@@ -150,13 +168,19 @@ export PYTHONPATH="$INSTALL_DIR"
 
 echo "  --- 录音 1 秒（验证声卡真能采）---"
 if [ -n "$CARD" ]; then
-  if timeout 6 arecord -D "$IN_DEV" -f S16_LE -r 16000 -c 1 -t raw -d 1 /tmp/xz-probe.raw 2>/dev/null \
+  # 注意：别用 `timeout` 去强杀 arecord/aplay —— 被 SIGTERM 打断时 USB 声卡的
+  # PCM 句柄不会正常释放，内核里会留下一个已死进程的 owner_pid，之后所有
+  # 打开都报 busy，只能 unbind/bind USB 设备复位。arecord 用 -d 1 自然结束。
+  if arecord -D "$IN_DEV" -f S16_LE -r 16000 -c 1 -t raw -d 1 /tmp/xz-probe.raw 2>/dev/null \
      && [ -s /tmp/xz-probe.raw ]; then
     SZ=$(stat -c%s /tmp/xz-probe.raw)
     ok "采到 ${SZ} 字节（期望 32000）"
   else
     warn "录音失败 —— 声卡可能缺权限或被占用"
     echo "    排查：arecord -D $IN_DEV -f S16_LE -r 16000 -c 1 -d 1 /tmp/t.raw"
+    echo "    若报 Device or resource busy：pkill -x pulseaudio；"
+    echo "    仍不行就复位 USB：echo 1-1 > /sys/bus/usb/drivers/usb/unbind && \\"
+    echo "                        echo 1-1 > /sys/bus/usb/drivers/usb/bind"
   fi
   rm -f /tmp/xz-probe.raw
 else
