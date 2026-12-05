@@ -132,6 +132,31 @@ else
   ok "系统没有 pulseaudio，无需处理"
 fi
 
+# ───────────────────────── 4.6 音量 ─────────────────────────
+# 踩过的坑：USB 声卡的 Mic 采集增益出厂常是 0%，arecord 能录到数据（底噪 rms≈50）
+# 但说话几乎没幅度，唤醒词永远不命中；喇叭音量也可能被静音。
+# 注意「能录音」不等于「能唤醒」，部署时必须把这两项拉起来并持久化。
+say "4.6 音量"
+if [ -n "$CARD" ] && command -v amixer >/dev/null; then
+  for ctrl in Speaker Master PCM Headphone; do
+    amixer -c "$CARD" sset "$ctrl" 100% unmute >/dev/null 2>&1 && ok "播放音量 $ctrl → 100%" && break
+  done
+  for ctrl in Mic Capture "Mic Capture"; do
+    if amixer -c "$CARD" sset "$ctrl" capture 100% >/dev/null 2>&1; then
+      ok "采集增益 $ctrl → 100%"
+      break
+    fi
+  done
+  # Auto Gain Control 会跟我们的自适应门限打架，关掉
+  amixer -c "$CARD" sset "Auto Gain Control" off >/dev/null 2>&1 && ok "已关闭 Auto Gain Control"
+  # 存进 /var/lib/alsa/asound.state，重启后由 alsa-restore 恢复
+  alsactl store >/dev/null 2>&1 && ok "音量已持久化（alsactl store）"
+  echo "    若底噪大到老误唤醒，把采集增益降到 70~80%："
+  echo "      amixer -c $CARD sset Mic capture 80% && alsactl store"
+else
+  warn "跳过（没有声卡或没有 amixer）"
+fi
+
 # ───────────────────────── 5. 写配置 ─────────────────────────
 if [ "$WRITE_CONFIG" = "1" ]; then
   say "5. 写配置"
