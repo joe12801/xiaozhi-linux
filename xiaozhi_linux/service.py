@@ -32,6 +32,7 @@ from .farewell import is_farewell
 from .greeter import Greeter
 from .kws import KwsDetector
 from .mcp import McpServer
+from .music import MusicClient, MusicPlayer
 from .opus_codec import FRAME_SAMPLES, OpusCodec
 from .ota import Failed, NeedActivation, OtaClient, Ready
 from .player import Player
@@ -82,7 +83,13 @@ class AssistantService(Listener):
         self.player = Player(self.backend)
         self.greeter = Greeter(self.backend, prefs.models_dir / "greet")
         self.ota = OtaClient(prefs)
-        self.mcp = McpServer(prefs, self._send_mcp, self._leave_ui)
+        self.music = MusicPlayer(
+            self.backend, MusicClient(prefs.music_server, prefs.music_user_id)
+        )
+        self.music.set_on_change(self._on_music_change)
+        self.mcp = McpServer(
+            prefs, self._send_mcp, self._leave_ui, self.music, self._music_starting
+        )
 
         self.state = State.BOOTING
         self.detail = "正在启动"
@@ -621,6 +628,8 @@ class AssistantService(Listener):
     async def _on_wake_word(self, keyword: str) -> None:
         _LOG.info("唤醒词命中: %s", keyword)
         self._kws = None
+        # 音乐和对话抢同一块声卡：用户喊我了，音乐先让路
+        self._stop_music("唤醒词")
         if self.state is not State.READY:
             return
         await self._wake_listen()
@@ -654,6 +663,30 @@ class AssistantService(Listener):
         if not self.prefs.wake or self.state is not State.READY:
             return
         self._schedule_wake(0.2)
+
+    # ------------------------------------------------------------------ 音乐
+
+    def _music_starting(self) -> None:
+        """音乐要开播了：把当前这句 TTS 和应答音收掉，别两边抢声卡。"""
+        self.greeter.stop()
+        try:
+            self.player.stop()
+        except Exception as exc:
+            _LOG.warning("收掉 TTS 出错: %s", exc)
+        _LOG.info("音乐开播，已让出 TTS")
+
+    def _stop_music(self, why: str) -> None:
+        if not self.music.is_playing:
+            return
+        _LOG.info("停掉音乐（%s）", why)
+        self.music.stop()
+
+    def _on_music_change(self, text: str) -> None:
+        """播放线程的状态变化，回到事件循环再发，避免跨线程动状态机。"""
+        loop = self._loop
+        if loop is None:
+            return
+        loop.call_soon_threadsafe(lambda: self._emit("music", text))
 
     # --------------------------------------------------------- 播报中打断
 
@@ -806,6 +839,8 @@ class AssistantService(Listener):
         if self.state is State.ASLEEP:
             _LOG.info("tts start 但已退出，丢掉")
             return
+        # 音乐正在放，云端又开口了：音乐让路，不然两边混在一起谁也听不清
+        self._stop_music("云端要说话")
         # 云端已经开口了，上行就别再占着麦克风，让给打断监听
         if self._listening:
             self._listening = False

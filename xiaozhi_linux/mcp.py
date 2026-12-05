@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable
 
 from . import log, system_ops as ops
 from .config import Prefs
+from .music import MusicClient, MusicPlayer, MusicServerError, Song, ffmpeg_available
 from .vision import VisionClient
 
 _LOG = log.get("mcp")
@@ -64,11 +65,16 @@ class McpServer:
         prefs: Prefs,
         send_mcp: Callable[[dict[str, Any]], Awaitable[None]],
         on_leave_ui: Callable[[], None] | None = None,
+        music: MusicPlayer | None = None,
+        on_music_start: Callable[[], None] | None = None,
     ) -> None:
         self.prefs = prefs
         self.send_mcp = send_mcp
         self.on_leave_ui = on_leave_ui or (lambda: None)
+        # 音乐开播前要把当前这句 TTS 收掉，两边抢同一块声卡
+        self.on_music_start = on_music_start or (lambda: None)
         self.vision = VisionClient(prefs)
+        self.music = music
         # 服务端下发的识图服务，initialize 里收
         self._vision_url_mem = ""
         self._vision_token_mem = ""
@@ -340,6 +346,73 @@ class McpServer:
                     self.prefs.express_app_key,
                 ),
             ),
+            T(
+                "self.music.play_song",
+                "播放一首歌。这是本设备唯一的音乐播放工具：用户想听歌、点歌、"
+                "播放音乐、来首歌、播放某首歌时，必须且只能调用本工具，"
+                "禁止使用其他任何音乐播放工具（如 play_music）。\n"
+                "参数：\n"
+                "  `song_name`: 歌名，例如：晴天\n"
+                "  `artist`: 歌手名（强烈建议提供，避免放到翻唱版），例如：周杰伦\n"
+                "  `source`: 音源，默认留空即可。只有用户明确说「油管」「YouTube」"
+                "「从油管找」时才填 mp3api；此时 song_name 只填歌名本身，"
+                "不要把「油管」两个字写进歌名。\n"
+                "返回：立即开始播放，无需向用户确认。",
+                [
+                    ("song_name", "string", "歌名，例如 晴天"),
+                    ("artist", "string", "歌手名，例如 周杰伦；能填就填，避免翻唱版"),
+                    ("source", "string", "留空走默认音源；用户说油管/YouTube 才填 mp3api"),
+                ],
+                ["song_name"],
+                lambda a: self._music_play_song(
+                    _str(a, "song_name"), _str(a, "artist"), _str(a, "source")
+                ),
+            ),
+            T(
+                "self.music.play_artist",
+                "播放某位歌手的歌（歌单/精选）。用户说「我想听周杰伦的歌单」"
+                "「放点陈奕迅的歌」「来几首邓紫棋的」时调用。\n"
+                "参数：\n"
+                "  `artist`: 歌手名，例如：周杰伦\n"
+                "  `limit`: 排几首，默认 10，上限 50\n"
+                "返回：立即开始按顺序播放，无需向用户确认。",
+                [
+                    ("artist", "string", "歌手名，例如 周杰伦"),
+                    ("limit", "integer", "排几首，默认 10，上限 50"),
+                ],
+                ["artist"],
+                lambda a: self._music_play_artist(
+                    _str(a, "artist"), _int(a, "limit", self.prefs.music_artist_limit)
+                ),
+            ),
+            T(
+                "self.music.stop",
+                "停止播放音乐。用户说「别放了」「停」「音乐关掉」「不要音乐了」时调用。",
+                [],
+                [],
+                lambda a: self._music_stop(),
+            ),
+            T(
+                "self.music.next",
+                "切到下一首。用户说「下一首」「换一首」「切歌」时调用。",
+                [],
+                [],
+                lambda a: self._music_next(),
+            ),
+            T(
+                "self.music.previous",
+                "回到上一首。用户说「上一首」「再放一遍刚才那首」时调用。",
+                [],
+                [],
+                lambda a: self._music_previous(),
+            ),
+            T(
+                "self.music.now_playing",
+                "查当前正在放什么歌。用户问「现在放的什么歌」「这是谁唱的」时调用。",
+                [],
+                [],
+                lambda a: self._music_status(),
+            ),
         ]
 
     # ------------------------------------------------------------------ 实现
@@ -410,6 +483,82 @@ class McpServer:
     def tool_names(self) -> list[str]:
         return [t.name for t in self.tools]
 
+    # ------------------------------------------------------------------ 音乐
+
+    def _music_guard(self) -> str:
+        """没配服务器 / 没有播放器 / 没有 ffmpeg 时，把原因原样告诉用户。"""
+        if self.music is None:
+            return (
+                "音乐功能没接上：设备还没配音乐服务器地址"
+                "（config 里的 music_server_url）。"
+            )
+        if not self.music.client.configured:
+            return "音乐功能没接上：music_server_url 是空的。"
+        if not ffmpeg_available():
+            return "音乐功能没接上：系统里没有 ffmpeg，装不了 mp3 解码。"
+        return ""
+
+    def _music_play_song(self, song_name: str, artist: str, source: str) -> str:
+        if not song_name:
+            return "没听清歌名，再说一遍歌名吧。"
+        err = self._music_guard()
+        if err:
+            return err
+        assert self.music is not None
+        # 说话和音乐抢同一块声卡：先把当前这句 TTS 收掉
+        self.on_music_start()
+        song = Song(title=song_name, artist=artist, source=source)
+        if not self.music.play([song]):
+            return f"没能开始播放《{song_name}》"
+        who = f" - {artist}" if artist else ""
+        return f"好的，正在播放《{song_name}》{who}"
+
+    def _music_play_artist(self, artist: str, limit: int) -> str:
+        if not artist:
+            return "没听清歌手名，再说一遍吧。"
+        err = self._music_guard()
+        if err:
+            return err
+        assert self.music is not None
+        limit = max(1, min(limit, 50))
+        try:
+            songs = self.music.client.search(artist=artist, limit=limit)
+        except MusicServerError as exc:
+            return f"搜{artist}的歌失败了：{exc}"
+        if not songs:
+            return f"没搜到{artist}的歌，换个歌手试试？"
+        self.on_music_start()
+        if not self.music.play(songs):
+            return f"没能开始播放{artist}的歌"
+        names = "、".join(s.title for s in songs[:5])
+        more = f" 等 {len(songs)} 首" if len(songs) > 5 else ""
+        return f"好的，{artist}的歌排了{len(songs)}首：{names}{more}"
+
+    def _music_stop(self) -> str:
+        if self.music is None:
+            return "音乐功能没接上。"
+        self.music.stop()
+        return "音乐已停止"
+
+    def _music_next(self) -> str:
+        if self.music is None or not self.music.is_playing:
+            return "现在没有在放音乐"
+        if not self.music.next():
+            return "已经是最后一首了"
+        return "好，切到下一首"
+
+    def _music_previous(self) -> str:
+        if self.music is None or not self.music.is_playing:
+            return "现在没有在放音乐"
+        if not self.music.previous():
+            return "已经是第一首了"
+        return "好，回到上一首"
+
+    def _music_status(self) -> str:
+        if self.music is None:
+            return "音乐功能没接上。"
+        return self.music.status()
+
     def run_for_debug(self, name: str, args: dict[str, Any] | None = None) -> str:
         """跳过 JSON-RPC 直接跑一次工具，给命令行自检用。"""
         tool = next((t for t in self.tools if t.name == name), None)
@@ -422,3 +571,5 @@ class McpServer:
 
     def close(self) -> None:
         self.vision.close()
+        if self.music is not None:
+            self.music.stop()

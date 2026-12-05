@@ -179,6 +179,33 @@ class Prefs:
     # ------------------------------------------------------------------ 行为
 
     @property
+    def music_server(self) -> str:
+        """音乐服务器地址（MeowMusicServer），留空就是没配。"""
+        return self._str("music_server_url", "").rstrip("/")
+
+    @music_server.setter
+    def music_server(self, value: str) -> None:
+        self.set("music_server_url", value.strip().rstrip("/"))
+
+    @property
+    def music_user_id(self) -> str:
+        """音乐服务器的用户 ID（自建歌单要它做 X-User-ID 头）。可留空。"""
+        return self._str("music_user_id", "")
+
+    @music_user_id.setter
+    def music_user_id(self, value: str) -> None:
+        self.set("music_user_id", value.strip())
+
+    @property
+    def music_artist_limit(self) -> int:
+        """「我想听 XX 的歌单」按歌手搜多少首排队。"""
+        return max(1, min(self._int("music_artist_limit", 10), 50))
+
+    @music_artist_limit.setter
+    def music_artist_limit(self, value: int) -> None:
+        self.set("music_artist_limit", max(1, min(int(value), 50)))
+
+    @property
     def wake(self) -> bool:
         """待命时是否一直听唤醒词。默认开，代价是常驻麦克风。"""
         return self._bool("wake_enabled", True)
