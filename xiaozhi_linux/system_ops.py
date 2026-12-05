@@ -49,65 +49,153 @@ def _which(name: str) -> bool:
 
 # ------------------------------------------------------------------ 音量
 
+# ALSA 上放音量的控件名各家不一样：声卡/板子不同，可能是 Master / Speaker / PCM /
+# Headphone。这台随身 WiFi 刷的 Armbian 就只有 Speaker，写死 Master 必然调不动。
+_PLAYBACK_CONTROLS = ("Master", "Speaker", "PCM", "Headphone", "Digital", "DAC")
 
-def get_volume() -> str:
+
+def _alsa_card_args(card: str) -> list[str]:
+    """``amixer`` 的选卡参数。``card`` 可以是 ``1`` / ``hw:1`` / ``plughw:1,0``。"""
+    c = (card or "").strip()
+    if not c:
+        return []
+    for prefix in ("plughw:", "hw:", "sysdefault:"):
+        if c.startswith(prefix):
+            c = c[len(prefix) :]
+            break
+    c = c.split(",", 1)[0].strip()
+    return ["-c", c] if c.isdigit() else []
+
+
+def _alsa_playback_control(card: str = "") -> str:
+    """找出这张卡上真正能调放音量的控件名。找不到返回空串。"""
+    if not _which("amixer"):
+        return ""
+    code, out, _ = _run(["amixer", *_alsa_card_args(card), "scontrols"])
+    if code != 0:
+        return ""
+    names = re.findall(r"Simple mixer control '([^']+)'", out)
+    for want in _PLAYBACK_CONTROLS:
+        if want in names:
+            return want
+    # 名字不在候选里：有 pvolume 能力（能调放音量）的第一个也行
+    for n in names:
+        c2, o2, _ = _run(["amixer", *_alsa_card_args(card), "sget", n])
+        if c2 == 0 and "pvolume" in o2:
+            return n
+    return ""
+
+
+def _pulse_ok() -> bool:
+    """pactl 装了不代表能用：这台设备上 PulseAudio 被屏蔽了，调用会直接失败。"""
+    if not _which("pactl"):
+        return False
+    code, _, _ = _run(["pactl", "info"], timeout=3)
+    return code == 0
+
+
+def _alsa_get(card: str, control: str) -> int | None:
+    """读 ALSA 放音量百分比。读不到返回 None。"""
+    code, out, _ = _run(["amixer", *_alsa_card_args(card), "sget", control])
+    if code != 0:
+        return None
+    m = re.search(r"\[(\d+)%\]", out)
+    return int(m.group(1)) if m else None
+
+
+def _alsa_set(card: str, control: str, value: str) -> bool:
+    code, _, err = _run(["amixer", *_alsa_card_args(card), "sset", control, value])
+    if code != 0:
+        _LOG.warning("amixer sset %s %s 失败: %s", control, value, err)
+        return False
+    return True
+
+
+def _alsa_persist() -> None:
+    """把音量落盘，重启后还在。没权限就算了，不影响本次生效。"""
+    if not _which("alsactl"):
+        return
+    _run(["alsactl", "store"], timeout=5)
+
+
+def get_volume(card: str = "") -> str:
     """读当前音量百分比。"""
-    if _which("pactl"):
+    if _pulse_ok():
         code, out, _ = _run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
         if code == 0:
             m = re.search(r"(\d+)%", out)
             if m:
                 return f"当前音量 {m.group(1)}%"
-    if _which("amixer"):
-        code, out, _ = _run(["amixer", "get", "Master"])
-        if code == 0:
-            m = re.search(r"\[(\d+)%\]", out)
-            if m:
-                return f"当前音量 {m.group(1)}%"
-    return "读不到音量：这台机器没有 pactl 也没有 amixer"
+    ctl = _alsa_playback_control(card)
+    if ctl:
+        got = _alsa_get(card, ctl)
+        if got is not None:
+            return f"当前音量 {got}%"
+    return "读不到音量：这张声卡上没有能调的放音控件"
 
 
-def set_volume(percent: int) -> str:
+def set_volume(percent: int, card: str = "") -> str:
+    """把音量设成绝对值。``card`` 留空用默认卡；``plughw:1,0`` 这种也认。"""
     percent = max(0, min(100, int(percent)))
-    if _which("pactl"):
+    if _pulse_ok():
         code, _, err = _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{percent}%"])
         if code == 0:
             return f"音量调到 {percent}%"
         _LOG.warning("pactl 调音量失败: %s", err)
-    if _which("amixer"):
-        code, _, err = _run(["amixer", "set", "Master", f"{percent}%"])
-        if code == 0:
-            return f"音量调到 {percent}%"
-        _LOG.warning("amixer 调音量失败: %s", err)
-    return "调不了音量：这台机器没有 pactl 也没有 amixer"
+    ctl = _alsa_playback_control(card)
+    if ctl and _alsa_set(card, ctl, f"{percent}%"):
+        _alsa_persist()
+        return f"音量调到 {percent}%"
+    return "调不了音量：这张声卡上没有能调的放音控件"
 
 
-def volume_step(action: str) -> str:
-    """up / down / max / mute。"""
+def volume_step(action: str, card: str = "") -> str:
+    """up / down / max / min / mute / unmute。
+
+    步进按「读当前值再算」做，不用 ``amixer sset 10%+``：后者在某些驱动上
+    是按 dB 换算的，跟界面上的百分比对不上，用户会觉得「怎么只变了一点」。
+    """
     action = action.strip().lower()
     if action == "max":
-        return set_volume(100)
-    if action == "mute":
-        if _which("pactl"):
-            code, _, _ = _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1"])
-            if code == 0:
-                return "已静音"
-        if _which("amixer"):
-            code, _, _ = _run(["amixer", "set", "Master", "mute"])
-            if code == 0:
-                return "已静音"
-        return "静音不了：没有 pactl / amixer"
+        return set_volume(100, card)
+    if action == "min":
+        return set_volume(0, card)
 
-    delta = "+10%" if action == "up" else "-10%"
-    if _which("pactl"):
-        code, _, _ = _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", delta])
+    if action in ("mute", "unmute"):
+        on = action == "mute"
+        if _pulse_ok():
+            code, _, _ = _run(
+                ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "1" if on else "0"]
+            )
+            if code == 0:
+                return "已静音" if on else "已取消静音"
+        ctl = _alsa_playback_control(card)
+        if ctl and _alsa_set(card, ctl, "mute" if on else "unmute"):
+            _alsa_persist()
+            return "已静音" if on else "已取消静音"
+        return "静音不了：这张声卡上没有能调的放音控件"
+
+    if action not in ("up", "down"):
+        return f"不认得「{action}」，可用：up / down / max / min / mute / unmute"
+
+    step = 10
+    cur: int | None = None
+    if _pulse_ok():
+        code, out, _ = _run(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
         if code == 0:
-            return f"音量{'调大' if action == 'up' else '调小'}了一点，现在{get_volume().replace('当前音量 ', '')}"
-    if _which("amixer"):
-        code, _, _ = _run(["amixer", "set", "Master", "10%+" if action == "up" else "10%-"])
-        if code == 0:
-            return f"音量{'调大' if action == 'up' else '调小'}了一点"
-    return "调不了音量：没有 pactl / amixer"
+            m = re.search(r"(\d+)%", out)
+            cur = int(m.group(1)) if m else None
+    if cur is None:
+        ctl = _alsa_playback_control(card)
+        cur = _alsa_get(card, ctl) if ctl else None
+    if cur is None:
+        return "调不了音量：读不到当前值"
+
+    target = max(0, min(100, cur + step if action == "up" else cur - step))
+    if target == cur:
+        return f"已经是{'最大' if action == 'up' else '最小'}了，音量 {cur}%"
+    word = "调大" if action == "up" else "调小"
+    return set_volume(target, card).replace("音量调到", f"音量{word}到")
 
 
 # ------------------------------------------------------------------ 亮度
@@ -231,11 +319,11 @@ def hostname() -> str:
         return "未知主机"
 
 
-def device_status() -> str:
+def device_status(card: str = "") -> str:
     """合成一份设备状态，字段名尽量跟固件对齐。"""
     lines = [
         f"主机：{hostname()}（{platform.system()} {platform.machine()}）",
-        f"音量：{get_volume()}",
+        f"音量：{get_volume(card)}",
     ]
     b = get_brightness()
     lines.append(f"屏幕亮度：{b or '不可调'}")

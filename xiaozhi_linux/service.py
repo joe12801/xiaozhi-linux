@@ -107,6 +107,10 @@ class AssistantService(Listener):
         self._connected_at = 0.0
 
         self._kws: KwsDetector | None = None
+        # 播报中打断用的那一路关键词检测。待命唤醒和打断监听都是 KwsDetector，
+        # 但生命周期完全不同：混在一个字段里，收打断时就会把待命那一路一起收掉，
+        # 或者反过来——打断那一路没被收掉、占着位置，待命唤醒永远起不来。
+        self._barge_kws: KwsDetector | None = None
         self._vad: BargeDetector | None = None
         self._judge: Judge | None = None
         self._call_ring: deque[np.ndarray] = deque(maxlen=PREROLL_FRAMES)
@@ -475,7 +479,9 @@ class AssistantService(Listener):
         if self.in_call:
             return "通话中"
         if self.prefs.wake:
-            return f"说「{self.prefs.wake_word}」叫我"
+            from .wake_words import split_words
+
+            return "说「" + "」或「".join(split_words(self.prefs.wake_word)) + "」叫我"
         return "待命"
 
     # ------------------------------------------------------------- 通话模式
@@ -616,6 +622,11 @@ class AssistantService(Listener):
             return
         if self.client is None or not self.client.is_ready:
             return
+        # 打断那一路还挂着（KwsDetector 命中后自己会收，这里只是防它没退干净）：
+        # 麦克风只有一块，先把它收掉，不然新的检测器抢不到设备。
+        if self._barge_kws is not None:
+            _LOG.info("待命唤醒要开麦，先收掉打断监听")
+            self._stop_barge_watch()
         d = KwsDetector(
             self.backend,
             self.prefs.models_dir / "kws",
@@ -681,6 +692,9 @@ class AssistantService(Listener):
             self.player.stop()
         except Exception as exc:
             _LOG.warning("收掉 TTS 出错: %s", exc)
+        # 音乐在放的时候不需要「播报中打断」那一路：状态马上要回待命，
+        # 留着它只会白占麦克风，还会让待命唤醒抢不到设备。
+        self._stop_barge_watch()
         _LOG.info("音乐开播，已让出 TTS")
 
     def _pause_music(self, why: str) -> None:
@@ -722,7 +736,7 @@ class AssistantService(Listener):
             return
         if not self.prefs.barge_in or not self.prefs.wake:
             return
-        if self._vad is not None or self._kws is not None:
+        if self._vad is not None or self._barge_kws is not None:
             return
 
         if self.prefs.barge_any:
@@ -746,20 +760,37 @@ class AssistantService(Listener):
             lambda kw: self._call_soon(lambda: asyncio.create_task(self._on_barge_word(kw))),
         )
         if k.start():
-            self._kws = k
+            self._barge_kws = k
             _LOG.info("打断监听已开（唤醒词）")
         else:
             _LOG.warning("打断监听起不来")
 
     def _stop_barge_watch(self) -> None:
+        """两路都要收：人声判定器和关键词检测器。
+
+        以前这里只收 ``_vad``。关键词那一路留在 ``_kws`` 上没被收掉，
+        ``_start_wake()`` 看到 ``_kws is not None`` 就直接 return，
+        待命唤醒再也起不来——表现就是「音乐放着，喊它没反应」。
+        """
         d, self._vad = self._vad, None
         if d is not None:
             d.stop()
-            _LOG.info("打断监听已关")
+            _LOG.info("打断监听已关（人声）")
+        k, self._barge_kws = self._barge_kws, None
+        if k is not None:
+            k.stop()
+            _LOG.info("打断监听已关（唤醒词）")
 
     async def _on_barge_word(self, keyword: str) -> None:
         _LOG.info("播报中喊了唤醒词: %s state=%s", keyword, self.state.name)
-        self._kws = None
+        self._barge_kws = None
+        # 竞态兜底：检测器起来之后状态可能已经回到待命（比如音乐开播把这一路顶掉了）。
+        # 这时候它不是「打断」而是一次正常唤醒，走打断逻辑会被静默丢掉——
+        # 用户听到的就是「我喊了它没反应」。
+        if self.state not in (State.SPEAKING, State.THINKING):
+            _LOG.info("不在播报中，按正常唤醒处理")
+            await self._on_wake_word(keyword)
+            return
         await self._barge_in()
 
     async def _on_barge_speech(self, pcm: np.ndarray) -> None:

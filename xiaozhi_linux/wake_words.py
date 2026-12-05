@@ -56,6 +56,16 @@ def label_of(word: str) -> str:
     return word.strip() or DEFAULT
 
 
+def split_words(word: str) -> list[str]:
+    """把配置里的唤醒词拆成一个个词。
+
+    配置可以写多个词同时听：``天猫精灵,小智小智``。分隔符用逗号 / 顿号 / 竖线，
+    **不能用空格**——自定义拼音本身就是用空格分隔声韵母的。
+    """
+    parts = [p.strip() for p in re.split(r"[,，、|]+", word or "") if p.strip()]
+    return parts or [DEFAULT]
+
+
 def _line_of(word: str) -> str:
     return f"{pinyin_of(word)} @{label_of(word)}"
 
@@ -85,24 +95,36 @@ def _valid(line: str, tokens: set[str]) -> bool:
 def install(directory: Path | str, word: str) -> str:
     """把当前唤醒词落到模型目录的 ``keywords.txt`` 上。
 
-    拼音里只要有一个 token 不在词表里，就整串退回默认词——写进去 sherpa 会直接
-    abort，宁可叫不醒也不能把进程搞崩。返回真正生效的那一行。
+    ``word`` 可以是逗号分隔的多个词（``天猫精灵,小智小智``），会写成多行，
+    sherpa 会同时监听全部——用户换了习惯、或者家里两个人叫法不一样时不用改配置。
+
+    拼音里只要有一个 token 不在词表里，这一个词就跳过；**全都**不行才退回默认词。
+    写进去 sherpa 会直接 abort，宁可少听一个词也不能把进程搞崩。
+    返回真正生效的内容（多行用 ``\\n`` 连起来），调用方拿它当缓存键。
     """
     directory = Path(directory)
     tokens = _tokens_of(directory)
-    want = word.strip() or DEFAULT
+    wanted = split_words(word)
 
-    line = _line_of(want)
-    if not _valid(line, tokens):
-        _LOG.warning("唤醒词「%s」拼音不在词表里，退回 %s", want, DEFAULT)
-        line = _line_of(DEFAULT)
+    lines: list[str] = []
+    for w in wanted:
+        line = _line_of(w)
+        if _valid(line, tokens):
+            if line not in lines:
+                lines.append(line)
+        else:
+            _LOG.warning("唤醒词「%s」拼音不在词表里，跳过", w)
+    if not lines:
+        _LOG.warning("一个能用的唤醒词都没有，退回 %s", DEFAULT)
+        lines = [_line_of(DEFAULT)]
 
+    text = "\n".join(lines)
     f = directory / "keywords.txt"
     try:
         current = f.read_text(encoding="utf-8").strip() if f.exists() else ""
-        if current != line:
-            f.write_text(line + "\n", encoding="utf-8")
-            _LOG.info("唤醒词换成「%s」 -> %s", want, line)
+        if current != text:
+            f.write_text(text + "\n", encoding="utf-8")
+            _LOG.info("唤醒词换成「%s」 -> %s", " / ".join(wanted), text.replace("\n", " | "))
     except Exception as exc:
         _LOG.warning("keywords.txt 写不进去: %s", exc)
-    return line
+    return text

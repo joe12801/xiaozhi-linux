@@ -211,24 +211,26 @@ class McpServer:
             ),
             T(
                 "self.audio_speaker.set_volume",
-                "设置系统音量。用户说「声音大一点」「音量调到 30」时调用，参数是 0 到 100 的百分比。",
+                "设置系统音量。用户说「音量调到 30」「声音调到一半」时调用，"
+                "参数是 0 到 100 的百分比。音乐正在放也照样生效，不用先停音乐。",
                 [("volume", "integer", "目标音量百分比 0-100")],
                 ["volume"],
-                lambda a: ops.set_volume(_int(a, "volume", 50)),
+                lambda a: ops.set_volume(_int(a, "volume", 50), self._card()),
             ),
             T(
                 "self.audio_speaker.get_volume",
-                "读取当前系统音量百分比。",
+                "读取当前系统音量百分比。用户问「现在音量多少」时调用。",
                 [],
                 [],
-                lambda a: ops.get_volume(),
+                lambda a: ops.get_volume(self._card()),
             ),
             T(
                 "self.audio_speaker.volume",
-                "调系统音量。用户说「大声点」「小声点」「调到最大」「静音」时调用。",
-                [("action", "string", "up / down / max / mute")],
+                "调系统音量。用户说「大声点」「小声点」「调到最大」「静音」「取消静音」时调用。"
+                "音乐正在放也照样生效，不用先停音乐。",
+                [("action", "string", "up / down / max / min / mute / unmute")],
                 ["action"],
-                lambda a: ops.volume_step(_str(a, "action")),
+                lambda a: ops.volume_step(_str(a, "action"), self._card()),
             ),
             T(
                 "self.screen.set_brightness",
@@ -285,7 +287,7 @@ class McpServer:
                 "要调音量或者亮度但不知道当前值，也先查一次。",
                 [],
                 [],
-                lambda a: ops.device_status(),
+                lambda a: ops.device_status(self._card()),
             ),
             T(
                 "self.web.open",
@@ -483,6 +485,14 @@ class McpServer:
         return answer
 
     # ------------------------------------------------------------------ 杂项
+
+    def _card(self) -> str:
+        """音量要落到配置里指定的那张声卡上。
+
+        设备上可能有好几张卡（板载 + USB），``amixer`` 不带 ``-c`` 走的是默认卡，
+        跟实际出声的那张不一定一致——调了没反应就是这么来的。
+        """
+        return self.prefs.output_device
 
     def tool_names(self) -> list[str]:
         return [t.name for t in self.tools]

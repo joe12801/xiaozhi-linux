@@ -226,7 +226,7 @@ class KwsDetector:
             import time
 
             t0 = time.monotonic()
-            # 把用户选的唤醒词写进 keywords.txt，返回真正生效的那一行
+            # 把用户选的唤醒词写进 keywords.txt，返回真正生效的那几行
             key = install_wake_word(self.model_dir, self.wake_word)
             spotter, from_cache = _CACHE.acquire(self.model_dir, key)
             stream = spotter.create_stream()
@@ -237,7 +237,8 @@ class KwsDetector:
                 "kws 就绪 %.0fms (缓存=%s)，开始听「%s」",
                 (time.monotonic() - t0) * 1000,
                 from_cache,
-                self.wake_word,
+                " / ".join(w.strip() for w in self.wake_word.split(",") if w.strip())
+                or self.wake_word,
             )
 
             while self._running:
