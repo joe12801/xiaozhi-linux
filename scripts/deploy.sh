@@ -181,14 +181,25 @@ if [ "$WRITE_CONFIG" = "1" ]; then
   "input_device": "$IN_DEV",
   "output_device": "$OUT_DEV",
   "barge_in": $BARGE,
+  "barge_any_speech": false,
   "wake_enabled": true,
-  "greet_on_wake": true
+  "greet_on_wake": true,
+  "listen_timeout_s": 30
 }
 EOF
   ok "写入 $CONFIG_FILE"
   echo "    $BARGE_NOTE"
-  echo "    回声消除：Linux 没有系统级 AEC，外放音量大时易自激。"
-  echo "    若出现自打断，把 barge_level 调成 2（迟钝）或 barge_in 改 false。"
+  echo "    回声消除：Linux 没有系统级 AEC，喇叭和麦克风贴近时回声会顶穿打断门限，"
+  echo "    把播报自己掐掉（尾音丢一两个字）。所以 barge_any_speech 默认 false："
+  echo "    打断必须喊唤醒词。实测采集增益别降，降了真人声唤不醒。"
+  echo ""
+  echo "    ⚠️ 改配置前必须先停服务：Prefs 启动时把配置读进内存，之后任何 set()"
+  echo "    （比如 vision_token 落盘）都会把内存快照整份写回文件，"
+  echo "    服务运行中在外部改的键会被无声冲掉。"
+  echo "    正确顺序：停服务 → 改 config.json → 启动服务。"
+  echo ""
+  echo "    音乐（可选）：配 music_server_url 指向 MeowMusicServer，"
+  echo "    例如 http://192.168.2.221:2233，需要系统里有 ffmpeg。"
 fi
 
 # ───────────────────────── 6. 冒烟测试 ─────────────────────────
