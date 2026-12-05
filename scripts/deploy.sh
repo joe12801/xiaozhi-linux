@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# xiaozhi-linux 部署脚本 —— 面向 512MB 的 MSM8916 随身 WiFi（Debian 12 / aarch64）
+#
+# 用法：
+#   bash deploy.sh              # 装依赖 + 写配置 + 自检
+#   bash deploy.sh --no-config  # 只装依赖，不动配置
+#
+# 设计约束：
+#   * 绝不装 pulseaudio（512MB 上它自己吃二三十兆）
+#   * 音频走 ALSA 的 arecord/aplay，USB 声卡不是 card 0 时自动探测并写进配置
+#   * 内存紧张时自动关掉打断监听（省约 20MB）
+
+set -uo pipefail
+
+REPO_URL="https://github.com/joe12801/xiaozhi-linux.git"
+INSTALL_DIR="${INSTALL_DIR:-$HOME/xiaozhi-linux}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/xiaozhi"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+WRITE_CONFIG=1
+[ "${1:-}" = "--no-config" ] && WRITE_CONFIG=0
+
+say()  { printf '\n\033[1;36m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+die()  { printf '  \033[31m✗\033[0m %s\n' "$*"; exit 1; }
+
+# ───────────────────────── 0. 环境预检 ─────────────────────────
+say "0. 环境预检"
+ARCH="$(uname -m)"
+GLIBC="$(ldd --version 2>&1 | head -1 | grep -oE '[0-9]+\.[0-9]+$' || echo 0)"
+MEM_MB="$(awk '/MemTotal/{printf "%d", $2/1024}' /proc/meminfo)"
+echo "  架构: $ARCH   glibc: $GLIBC   内存: ${MEM_MB}MB   Python: $(python3 -V 2>&1 | cut -d' ' -f2)"
+
+case "$ARCH" in
+  aarch64|arm64) ok "64 位 ARM，sherpa-onnx 有现成 wheel" ;;
+  armv7l|armv7)  warn "32 位 ARM：sherpa-onnx 的 armv7l wheel 要求 glibc ≥ 2.35"
+                 awk -v g="$GLIBC" 'BEGIN{exit !(g+0 < 2.35)}' && \
+                   die "glibc $GLIBC 太旧，armv7l wheel 装不上。升级到 Debian 12 / Ubuntu 22.04+"
+                 ok "glibc 满足 armv7l wheel 要求" ;;
+  x86_64)        ok "x86_64，wheel 齐全" ;;
+  *)             die "未知架构 $ARCH" ;;
+esac
+
+[ "$(id -u)" = "0" ] || warn "不是 root，apt 可能要 sudo"
+
+# ───────────────────────── 1. 系统包 ─────────────────────────
+say "1. 系统包（不装 pulseaudio）"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq 2>/dev/null || warn "apt update 失败，继续尝试安装"
+apt-get install -y -qq --no-install-recommends \
+    python3 python3-pip python3-venv \
+    python3-numpy python3-pil \
+    alsa-utils libopus0 \
+    git ca-certificates curl \
+    xdg-utils 2>&1 | tail -3
+ok "系统包装好"
+
+# ───────────────────────── 2. 代码 ─────────────────────────
+say "2. 拉取项目"
+if [ -d "$INSTALL_DIR/.git" ]; then
+  git -C "$INSTALL_DIR" pull -q --ff-only && ok "已更新到最新" || warn "git pull 跳过（本地有改动？）"
+else
+  git clone -q --depth 1 "$REPO_URL" "$INSTALL_DIR" && ok "克隆到 $INSTALL_DIR" \
+    || die "克隆失败，检查网络"
+fi
+
+# ───────────────────────── 3. Python 依赖 ─────────────────────────
+say "3. Python 依赖"
+# Debian 12+ 的 PEP 668 会拦系统级 pip，用 venv 最稳
+if [ ! -d "$INSTALL_DIR/.venv" ]; then
+  python3 -m venv --system-site-packages "$INSTALL_DIR/.venv" \
+    && ok "venv 建好（复用系统的 numpy/Pillow，省磁盘）" \
+    || die "venv 建不起来，装 python3-venv"
+fi
+"$INSTALL_DIR/.venv/bin/pip" install -q --upgrade pip 2>&1 | tail -1
+# numpy / Pillow 走系统包（--system-site-packages 已可见），只装这三个
+"$INSTALL_DIR/.venv/bin/pip" install -q websockets sherpa-onnx requests 2>&1 | tail -3
+"$INSTALL_DIR/.venv/bin/python" -c "
+import websockets, sherpa_onnx, requests, numpy, PIL
+print(f'  websockets {websockets.__version__}')
+print(f'  sherpa_onnx {sherpa_onnx.__version__}')
+print(f'  numpy {numpy.__version__}   Pillow {PIL.__version__}')
+" || die "依赖校验失败"
+ok "Python 依赖就绪"
+
+# ───────────────────────── 4. 声卡探测 ─────────────────────────
+say "4. 声卡探测"
+CARD=""
+if [ -d /dev/snd ]; then
+  ok "/dev/snd 存在"
+  if command -v arecord >/dev/null; then
+    echo "  --- 采集设备 ---"
+    arecord -l 2>/dev/null | grep -E "^card" | sed 's/^/    /' || echo "    （无）"
+    echo "  --- 播放设备 ---"
+    aplay -l 2>/dev/null | grep -E "^card" | sed 's/^/    /' || echo "    （无）"
+    # 优先挑 USB 声卡（板载通常没有，或排在后面）
+    USB_CARD="$(arecord -l 2>/dev/null | grep -iE 'usb|device' | grep -oE '^card [0-9]+' | head -1 | grep -oE '[0-9]+')"
+    CARD="${USB_CARD:-$(arecord -l 2>/dev/null | grep -oE '^card [0-9]+' | head -1 | grep -oE '[0-9]+')}"
+  fi
+else
+  warn "/dev/snd 不存在 —— 声卡没被识别"
+  echo "    排查：dmesg | grep -i usb   看 USB 声卡有没有被认到"
+  echo "    USB 声卡需要 host 模式：echo host > /sys/kernel/debug/usb/ci_hdrc.0/role"
+  echo "    且必须用带独立供电的 USB hub，棒子的 USB 口带不动"
+fi
+
+if [ -n "$CARD" ]; then
+  ok "选定声卡 card $CARD"
+  IN_DEV="hw:$CARD,0"
+  OUT_DEV="hw:$CARD,0"
+else
+  warn "没有可用声卡，配置留空（会跑 null 后端）"
+  IN_DEV=""
+  OUT_DEV=""
+fi
+
+# ───────────────────────── 5. 写配置 ─────────────────────────
+if [ "$WRITE_CONFIG" = "1" ]; then
+  say "5. 写配置"
+  mkdir -p "$CONFIG_DIR"
+  [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$CONFIG_FILE.bak.$(date +%s)" && ok "旧配置已备份"
+
+  # 内存 < 400MB 就关掉打断监听，省一路线程约 20MB
+  if [ "$MEM_MB" -lt 400 ]; then
+    BARGE="false"; BARGE_NOTE="内存 ${MEM_MB}MB 偏紧，关掉打断（播报中只能喊唤醒词）"
+  else
+    BARGE="true";  BARGE_NOTE="内存够，开着人声打断"
+  fi
+
+  cat > "$CONFIG_FILE" <<EOF
+{
+  "audio_backend": "alsa",
+  "input_device": "$IN_DEV",
+  "output_device": "$OUT_DEV",
+  "barge_in": $BARGE,
+  "wake_enabled": true,
+  "greet_on_wake": true
+}
+EOF
+  ok "写入 $CONFIG_FILE"
+  echo "    $BARGE_NOTE"
+  echo "    回声消除：Linux 没有系统级 AEC，外放音量大时易自激。"
+  echo "    若出现自打断，把 barge_level 调成 2（迟钝）或 barge_in 改 false。"
+fi
+
+# ───────────────────────── 6. 冒烟测试 ─────────────────────────
+say "6. 冒烟测试"
+cd "$INSTALL_DIR" || die "进不去 $INSTALL_DIR"
+export PYTHONPATH="$INSTALL_DIR"
+
+echo "  --- 录音 1 秒（验证声卡真能采）---"
+if [ -n "$CARD" ]; then
+  if timeout 6 arecord -D "$IN_DEV" -f S16_LE -r 16000 -c 1 -t raw -d 1 /tmp/xz-probe.raw 2>/dev/null \
+     && [ -s /tmp/xz-probe.raw ]; then
+    SZ=$(stat -c%s /tmp/xz-probe.raw)
+    ok "采到 ${SZ} 字节（期望 32000）"
+  else
+    warn "录音失败 —— 声卡可能缺权限或被占用"
+    echo "    排查：arecord -D $IN_DEV -f S16_LE -r 16000 -c 1 -d 1 /tmp/t.raw"
+  fi
+  rm -f /tmp/xz-probe.raw
+else
+  warn "跳过（没有声卡）"
+fi
+
+echo
+echo "  --- 单元测试 ---"
+if timeout 240 "$INSTALL_DIR/.venv/bin/python" -m unittest discover -s "$INSTALL_DIR/tests" 2>&1 | tail -4; then
+  ok "单元测试跑完"
+else
+  warn "单元测试有失败项（上方有详情）"
+fi
+
+echo
+echo "  --- 环境自检 ---"
+timeout 90 "$INSTALL_DIR/.venv/bin/python" -m xiaozhi_linux --check 2>&1 | grep -vE '^\[?Xz' | tail -25
+
+# ───────────────────────── 7. 收尾 ─────────────────────────
+say "7. 完成"
+cat <<EOF
+  安装目录: $INSTALL_DIR
+  配置:     $CONFIG_FILE
+  解释器:   $INSTALL_DIR/.venv/bin/python
+
+  启动:
+    cd $INSTALL_DIR
+    PYTHONPATH=. .venv/bin/python -m xiaozhi_linux
+
+  首次运行会打印 6 位绑定验证码，去 https://xiaozhi.me 绑定设备。
+
+  开机自启（可选）:
+    sudo tee /etc/systemd/system/xiaozhi.service >/dev/null <<'UNIT'
+[Unit]
+Description=xiaozhi voice assistant
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$USER
+WorkingDirectory=$INSTALL_DIR
+Environment=PYTHONPATH=$INSTALL_DIR
+ExecStart=$INSTALL_DIR/.venv/bin/python -m xiaozhi_linux
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl enable --now xiaozhi
+EOF
