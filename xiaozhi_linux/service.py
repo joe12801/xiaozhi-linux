@@ -29,6 +29,7 @@ from .barge import PREROLL_FRAMES, BargeDetector, Judge, Sensitivity, dbfs
 from .client import Listener, XiaozhiClient
 from .config import Prefs
 from .farewell import is_farewell
+from .greeter import Greeter
 from .kws import KwsDetector
 from .mcp import McpServer
 from .opus_codec import FRAME_SAMPLES, OpusCodec
@@ -64,6 +65,8 @@ LISTEN_ARM_MUTE_MS = 250
 FAREWELL_GRACE_S = 8.0
 # 打断时抢下的预录，超过这个时间就是上一轮遗留的，扔掉
 PREROLL_TTL_S = 3.0
+# 应答音最长 1.73s，播不完也不能把开麦一直卡住
+GREET_TIMEOUT_S = 3.0
 
 
 class AssistantService(Listener):
@@ -77,6 +80,7 @@ class AssistantService(Listener):
         self.codec = OpusCodec()
         self.recorder = Recorder(self.backend)
         self.player = Player(self.backend)
+        self.greeter = Greeter(self.backend, prefs.models_dir / "greet")
         self.ota = OtaClient(prefs)
         self.mcp = McpServer(prefs, self._send_mcp, self._leave_ui)
 
@@ -266,6 +270,8 @@ class AssistantService(Listener):
         self._cancel_timer("wake")
         self._stop_wake()
         self._stop_barge_watch()
+        # 用户直接点麦克风，别让应答音还在那儿念
+        self.greeter.stop()
 
         # 手动起头的一轮也会开启一场对话；已经在对话里就沿用原来的截止时间
         if self._session_until == 0.0:
@@ -356,6 +362,7 @@ class AssistantService(Listener):
         self._session_until = 0.0
         self._pending_preroll = None
         self._stop_barge_watch()
+        self.greeter.stop()
         await self._cancel_upload()
         self.recorder.stop()
         self.player.stop()
@@ -390,6 +397,7 @@ class AssistantService(Listener):
         self._session_until = 0.0
         self._pending_preroll = None
         self._stop_barge_watch()
+        self.greeter.stop()
         if self.in_call:
             await self.end_call("退出")
         self._cancel_timer("wake")
@@ -436,6 +444,7 @@ class AssistantService(Listener):
         self._cancel_timer("wake")
         self._stop_wake()
         self._stop_barge_watch()
+        self.greeter.stop()
 
         if not self.backend.open_input():
             _LOG.warning("通话：麦克风打不开，退回普通模式")
@@ -581,6 +590,20 @@ class AssistantService(Listener):
     async def _wake_listen(self) -> None:
         if self.state is not State.READY:
             return
+        # 应答音播完才开麦：先垫一句本地短话填掉云端 TTS 的空白，
+        # 同时免得把应答音自己录进去送回云端。关掉应答音就直接开麦。
+        if self.prefs.greet and self.greeter.available:
+            self._emit("state", "在应答")
+            done = asyncio.Event()
+            loop = self._loop
+            self.greeter.play(lambda: loop and loop.call_soon_threadsafe(done.set))
+            try:
+                await asyncio.wait_for(done.wait(), timeout=GREET_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                _LOG.warning("应答音超时，直接开麦")
+                self.greeter.stop()
+            if self.state is not State.READY:
+                return
         if self.prefs.call_mode:
             await self.start_call()
         else:
@@ -894,6 +917,7 @@ class AssistantService(Listener):
         self._session_until = 0.0
         self.recorder.stop()
         self.player.stop()
+        self.greeter.stop()
         self._cancel_timer("wake")
         self._stop_wake()
         self._stop_barge_watch()
@@ -949,6 +973,7 @@ class AssistantService(Listener):
                 pass
         self.recorder.stop()
         self.player.stop()
+        self.greeter.shutdown()
         self.backend.close_input()
         client, self.client = self.client, None
         if client is not None:

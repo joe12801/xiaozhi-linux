@@ -444,6 +444,26 @@ def list_windows() -> str:
     return "读不到窗口列表：没装 wmctrl 或 xdotool"
 
 
+def active_window() -> str:
+    """当前聚焦的窗口标题。读不到就返回空串，调用方自己决定怎么兜。"""
+    if _which("xdotool"):
+        code, out, _ = _run(["xdotool", "getactivewindow", "getwindowname"])
+        if code == 0 and out:
+            return out
+    if _which("xprop"):
+        code, out, _ = _run(["xprop", "-root", "_NET_ACTIVE_WINDOW"])
+        # 形如 _NET_ACTIVE_WINDOW(WINDOW): window id # 0x200003
+        wid = out.rsplit("#", 1)[-1].strip() if "#" in out else ""
+        if code == 0 and wid and wid != "0x0":
+            code, name, _ = _run(["xprop", "-id", wid, "_NET_WM_NAME"])
+            # 形如 _NET_WM_NAME(UTF8_STRING) = "标题"
+            if code == 0 and "=" in name:
+                title = name.rsplit("=", 1)[-1].strip().strip('"')
+                if title:
+                    return title
+    return ""
+
+
 def go_home() -> str:
     """回到桌面：把所有窗口最小化。"""
     if _which("wmctrl"):

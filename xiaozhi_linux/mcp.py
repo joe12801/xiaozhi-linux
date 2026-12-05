@@ -289,6 +289,16 @@ class McpServer:
                 lambda a: self._open_web(_str(a, "query")),
             ),
             T(
+                "self.screen.look",
+                "读一遍当前屏幕上的文字和按钮，回答用户「这页写了什么」「现在是什么界面」"
+                "「上面那个按钮叫什么」。只读不点，不会改变任何东西。\n"
+                "和 self.screen.capture 的区别：这个不带问题、只把界面内容念出来，"
+                "用户已经说明白想看什么的时候用 capture。",
+                [],
+                [],
+                lambda a: self._look(),
+            ),
+            T(
                 "self.screen.capture",
                 "截一张当前屏幕，让云端看图回答问题。用户说「你看看这个界面」「屏幕上写的什么」"
                 "「帮我看看这个报错」这类需要「看屏幕」的请求时调用。"
@@ -341,6 +351,37 @@ class McpServer:
     def _open_web(self, query: str) -> str:
         self.on_leave_ui()
         return ops.open_web(query)
+
+    def _look(self) -> str:
+        """读一遍屏幕。
+
+        Android 版靠无障碍服务 dump 控件树，能直接拿到文字和按钮名。
+        Linux 没有等价物，这里走截图 + 识图，让识图服务照着念。
+        另把窗口标题附上——这个是本地就能拿到的硬信息，比识图猜得准。
+        """
+        jpeg, note = ops.screenshot()
+        if jpeg is None:
+            return note
+        answer = self.vision.explain(
+            jpeg,
+            "请读一遍这张屏幕截图：按从上到下的顺序，把上面的文字和按钮名称都列出来，"
+            "并说明这是哪个应用、哪个界面。只描述看到的内容，不要猜测。",
+        )
+        windows = ""
+        try:
+            # 当前聚焦的窗口比整张窗口列表有用：整张列表里全是面板、桌面这类噪音
+            got = ops.active_window()
+            if got:
+                windows = f"\n\n当前窗口：{got}"
+        except Exception as exc:
+            _LOG.debug("读当前窗口失败: %s", exc)
+        if not answer:
+            return (
+                f"{note}，但识图服务没给结果，读不出屏幕内容。"
+                "检查一下配置里的 vision_base_url / vision_api_key / vision_model，"
+                "或者看云端有没有下发 vision 服务。" + windows
+            )
+        return answer + windows
 
     def _capture(self, question: str) -> str:
         jpeg, note = ops.screenshot()

@@ -22,3 +22,7 @@ config.json
 htmlcov/
 *.wav
 /tmp/
+
+# 唤醒应答音（greet1~3.wav）是运行必需的二进制依赖。
+# 必须放在 *.wav 之后 —— git 的忽略规则是最后一条匹配生效，写在前面会被覆盖。
+!models/greet/*.wav

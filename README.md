@@ -78,10 +78,10 @@ python -m xiaozhi_linux
 **MCP 工具（云端下发调用）**
 
 `self.application.launch` / `list_installed` / `stop`、`self.system.home` / `windows` / `now` / `battery` / `set_alarm`、
-`self.audio_speaker.set_volume` / `get_volume` / `volume`、`self.screen.set_brightness` / `capture`、
+`self.audio_speaker.set_volume` / `get_volume` / `volume`、`self.screen.set_brightness` / `look` / `capture`、
 `self.media.play` / `now`、`self.web.open`、`self.camera.take_photo`、`self.get_device_status`、`self.express.query`
 
-`python -m xiaozhi_linux --list-tools` 看完整说明。
+共 20 个。`python -m xiaozhi_linux --list-tools` 看完整说明。
 
 **一个原则：不谎报成功**
 
@@ -186,7 +186,13 @@ xiaozhi_linux/
 | 界面 | 悬浮球 + 悬浮面板 + 设置页 | 终端（命令行交互） |
 | 打断 | 另开一路监听 | 同一个判定器 |
 | 截图识图 | 相机拍照 | 截屏 + 摄像头拍照 |
-| 手机专属工具 | 打电话、拼多多、菜鸟、无障碍代操作、飞牛音乐 | **不提供**（Linux 上没有对应物） |
+| 读屏 | 无障碍服务 dump 控件树 | 截图 + 识图 + 当前窗口标题 |
+| 唤醒应答音 | `MediaPlayer` 播 assets 里的 wav | 内存直读 wav，零准备延迟 |
+| 手机专属工具 | 打电话、拼多多、菜鸟、代操作、飞牛音乐 | **不提供**（Linux 上没有对应物） |
+
+**`self.screen.task`（GUI 代操作）故意没做**：Android 靠无障碍服务拿控件树，Linux 只能用 `xdotool` 照着坐标盲点，点错地方可能误删文件。报给云端一个不靠谱的工具比不报更糟，所以直接不注册。
+
+**读屏比 Android 版弱一档**：Android 能直接拿到控件的文字和按钮名，Linux 这边得靠识图服务看截图猜。窗口标题是本地硬拿的，那部分准。
 
 **最需要注意的是回声消除**：Android 上系统会把喇叭里自己的 TTS 当回声消掉，Linux 的 PulseAudio 没有等价的「通话音源」概念。所以「一开口就打断」全靠门限压——外放音量大、麦克风离喇叭近的时候容易自激，把灵敏度调成「迟钝」：
 
@@ -214,6 +220,7 @@ xiaozhi_linux/
 | `barge_in` | `true` | 播报中能不能打断 |
 | `barge_any_speech` | `true` | `true` = 一开口就打断，`false` = 必须喊唤醒词 |
 | `barge_level` | `1` | 0 灵敏 / 1 标准 / 2 迟钝 |
+| `greet_on_wake` | `true` | 唤醒后先垫一句本地应答音，再开麦 |
 | `call_mode` | `false` | 唤醒后直接进通话模式 |
 | `audio_backend` | `auto` | `auto` / `pulse` / `alsa` / `null` |
 | `input_device` / `output_device` | 空 | 指定音频设备 |

@@ -315,15 +315,6 @@ class Prefs:
         self.set("express_app_key", value.strip())
 
     @property
-    def agent_enabled(self) -> bool:
-        """代操作总开关。关掉之后云端调 self.screen.task 会被直接拒绝。"""
-        return self._bool("agent_enabled", True)
-
-    @agent_enabled.setter
-    def agent_enabled(self, value: bool) -> None:
-        self.set("agent_enabled", bool(value))
-
-    @property
     def audio_backend(self) -> str:
         """音频后端：auto / pulse / alsa / null。"""
         return self._str("audio_backend", "auto")

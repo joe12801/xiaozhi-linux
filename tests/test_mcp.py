@@ -41,8 +41,16 @@ class McpTest(unittest.TestCase):
         self.assertIn("self.system.now", names)
         self.assertIn("self.audio_speaker.set_volume", names)
         self.assertIn("self.screen.capture", names)
+        self.assertIn("self.screen.look", names)
         self.assertIn("self.camera.take_photo", names)
         self.assertIn("self.express.query", names)
+
+    def test_screen_look_takes_no_args(self):
+        """读屏不带问题——带问题的是 capture，两个别混。"""
+        tool = next(t for t in self.mcp.tools if t.name == "self.screen.look")
+        self.assertEqual(tool.params, [])
+        self.assertEqual(tool.required, [])
+        self.assertEqual(tool.schema()["properties"], {})
 
     def test_android_only_tools_are_absent(self):
         """手机专属的工具在 Linux 上不该注册，报上去只会让模型调了然后失败。"""
