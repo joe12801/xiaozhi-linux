@@ -1,0 +1,24 @@
+# 唤醒词模型（sherpa-onnx 中文 KWS，zipformer2）
+# 和 Android 版 app/src/main/assets/kws/ 下的是同一份，直接复用。
+# 这几个是运行必需的二进制依赖，随仓库一起提供以便开箱即用 —— 不要忽略它们。
+# 运行时生成的唤醒词表则是本地产物，忽略。
+models/kws/keywords.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 配置里有 token，别提交
+config.json
+*.local.json
+.env
+
+# 测试 / 临时产物
+.pytest_cache/
+.coverage
+htmlcov/
+*.wav
+/tmp/

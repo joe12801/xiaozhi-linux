@@ -1,0 +1,383 @@
+"""设备侧 MCP：把 Linux 上能干的事包装成工具，让云端的模型来调。
+
+对应 Android 版的 ``McpServer.kt``。消息走同一条 WebSocket，
+外壳是 ``{"type":"mcp","payload":<JSON-RPC>}``。
+
+和 Android 版的差别：手机专属的工具（打电话、拼多多、菜鸟、无障碍代操作）在 Linux 上
+没有对应物，直接不注册——报给云端一个不存在的工具只会让模型去调然后失败。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from . import log, system_ops as ops
+from .config import Prefs
+from .vision import VisionClient
+
+_LOG = log.get("mcp")
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    # (参数名, 类型, 说明)
+    params: list[tuple[str, str, str]] = field(default_factory=list)
+    required: list[str] = field(default_factory=list)
+    run: Callable[[dict[str, Any]], str] = lambda args: ""
+
+    def schema(self) -> dict[str, Any]:
+        props = {n: {"type": t, "description": d} for n, t, d in self.params}
+        return {"type": "object", "properties": props, "required": list(self.required)}
+
+
+def _str(args: dict[str, Any], key: str, default: str = "") -> str:
+    v = args.get(key, default)
+    return v.strip() if isinstance(v, str) else (str(v) if v is not None else default)
+
+
+def _int(args: dict[str, Any], key: str, default: int = 0) -> int:
+    v = args.get(key, default)
+    if isinstance(v, bool):
+        return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    v = args.get(key, default)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
+
+
+class McpServer:
+    def __init__(
+        self,
+        prefs: Prefs,
+        send_mcp: Callable[[dict[str, Any]], Awaitable[None]],
+        on_leave_ui: Callable[[], None] | None = None,
+    ) -> None:
+        self.prefs = prefs
+        self.send_mcp = send_mcp
+        self.on_leave_ui = on_leave_ui or (lambda: None)
+        self.vision = VisionClient(prefs)
+        # 服务端下发的识图服务，initialize 里收
+        self._vision_url_mem = ""
+        self._vision_token_mem = ""
+        self.tools: list[Tool] = self._build_tools()
+
+    # ------------------------------------------------------------------ 协议
+
+    async def handle(self, payload: dict[str, Any] | None) -> None:
+        if not isinstance(payload, dict):
+            return
+        method = str(payload.get("method") or "")
+        has_id = "id" in payload and payload.get("id") is not None
+        if not has_id or method.startswith("notifications"):
+            return
+        rid = payload.get("id")
+        _LOG.info("mcp< %s", method)
+
+        if method in ("initialize", "server/discover"):
+            self._read_vision(payload.get("params"))
+            await self._reply(
+                rid,
+                {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "xiaozhi-linux", "version": "1.0"},
+                },
+            )
+        elif method == "ping":
+            await self._reply(rid, {})
+        elif method == "tools/list":
+            await self._reply(rid, {"tools": self._tools_json()})
+        elif method == "tools/call":
+            await self._call_tool(rid, payload.get("params"))
+        else:
+            await self._reply_error(rid, -32601, f"Method not found: {method}")
+
+    def _read_vision(self, params: Any) -> None:
+        """官方的 mcp_tools.cc 在 initialize 的 params.capabilities.vision 里
+        下发识图服务的地址和 token，拍照识物要靠它。"""
+        if not isinstance(params, dict):
+            return
+        caps = params.get("capabilities")
+        if not isinstance(caps, dict):
+            return
+        vision = caps.get("vision")
+        if not isinstance(vision, dict):
+            return
+        url = str(vision.get("url") or "").strip()
+        if not url:
+            return
+        self._vision_url_mem = url
+        self._vision_token_mem = str(vision.get("token") or "")
+        # 落盘一份：进程重启后也能直接用
+        self.prefs.vision_url = url
+        self.prefs.vision_token = self._vision_token_mem
+        _LOG.info("收到官方识图服务: %s", url)
+
+    async def _reply(self, rid: Any, result: dict[str, Any]) -> None:
+        await self.send_mcp({"jsonrpc": "2.0", "id": rid, "result": result})
+
+    async def _reply_error(self, rid: Any, code: int, message: str) -> None:
+        await self.send_mcp({"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}})
+
+    async def _call_tool(self, rid: Any, params: Any) -> None:
+        p = params if isinstance(params, dict) else {}
+        name = str(p.get("name") or "")
+        args = p.get("arguments")
+        args = args if isinstance(args, dict) else {}
+
+        tool = next((t for t in self.tools if t.name == name), None)
+        if tool is None:
+            await self._reply_error(rid, -32602, f"Unknown tool: {name}")
+            return
+
+        try:
+            text = tool.run(args)
+        except Exception as exc:
+            _LOG.warning("工具 %s 执行失败: %s", name, exc)
+            text = f"工具执行失败：{exc}"
+
+        _LOG.info("mcp> %s -> %s", name, text[:80])
+        await self._reply(
+            rid,
+            {"content": [{"type": "text", "text": text}], "isError": False},
+        )
+
+    def _tools_json(self) -> list[dict[str, Any]]:
+        return [
+            {"name": t.name, "description": t.description, "inputSchema": t.schema()}
+            for t in self.tools
+        ]
+
+    # ------------------------------------------------------------------ 工具
+
+    def _build_tools(self) -> list[Tool]:
+        T = Tool
+        return [
+            T(
+                "self.application.launch",
+                "打开电脑上的一个应用。用户说「打开浏览器」「打开终端」「打开计算器」时调用。"
+                "app_name 传用户说的应用名，系统会做模糊匹配。",
+                [("app_name", "string", "应用名称，例如 浏览器、终端、计算器、文件管理器")],
+                ["app_name"],
+                lambda a: self._launch(_str(a, "app_name")),
+            ),
+            T(
+                "self.application.list_installed",
+                "列出电脑上已安装的应用名称。当不确定应用叫什么、或者上一条打开失败时，先用它查一遍。",
+                [("filter", "string", "可选，按关键字过滤，例如 浏览器")],
+                [],
+                lambda a: ops.list_apps(_str(a, "filter")),
+            ),
+            T(
+                "self.application.stop",
+                "关闭电脑上正在运行的应用。用户说「关闭浏览器」「把终端关掉」时调用。"
+                "app_name 传用户说的应用名，系统会做模糊匹配。",
+                [("app_name", "string", "要关闭的应用名称，例如 浏览器、终端")],
+                ["app_name"],
+                lambda a: ops.stop_app(_str(a, "app_name")),
+            ),
+            T(
+                "self.system.home",
+                "回到桌面（把所有窗口最小化）。用户说「回到桌面」「把窗口都收起来」时调用。",
+                [],
+                [],
+                lambda a: ops.go_home(),
+            ),
+            T(
+                "self.system.windows",
+                "列出当前打开的窗口标题。用户问「现在开着什么」「有哪些窗口」时调用。只读不点。",
+                [],
+                [],
+                lambda a: ops.list_windows(),
+            ),
+            T(
+                "self.audio_speaker.set_volume",
+                "设置系统音量。用户说「声音大一点」「音量调到 30」时调用，参数是 0 到 100 的百分比。",
+                [("volume", "integer", "目标音量百分比 0-100")],
+                ["volume"],
+                lambda a: ops.set_volume(_int(a, "volume", 50)),
+            ),
+            T(
+                "self.audio_speaker.get_volume",
+                "读取当前系统音量百分比。",
+                [],
+                [],
+                lambda a: ops.get_volume(),
+            ),
+            T(
+                "self.audio_speaker.volume",
+                "调系统音量。用户说「大声点」「小声点」「调到最大」「静音」时调用。",
+                [("action", "string", "up / down / max / mute")],
+                ["action"],
+                lambda a: ops.volume_step(_str(a, "action")),
+            ),
+            T(
+                "self.screen.set_brightness",
+                "设置屏幕亮度。用户说「屏幕亮一点」「太刺眼了调暗点」「亮度调到 30」时调用，"
+                "参数是 0 到 100 的百分比。台式机没有背光，会如实告诉你调不了。",
+                [("brightness", "integer", "目标亮度百分比 0-100")],
+                ["brightness"],
+                lambda a: ops.set_brightness(_int(a, "brightness", 50)),
+            ),
+            T(
+                "self.media.play",
+                "控制正在播放的媒体：暂停、继续、下一首、上一首、停止。"
+                "用户说「暂停」「继续放」「下一首」时调用。",
+                [("action", "string", "pause / resume / next / previous / stop")],
+                ["action"],
+                lambda a: ops.media_control(_str(a, "action")),
+            ),
+            T(
+                "self.media.now",
+                "用户问「现在放的是什么」「谁唱的」时调用，返回当前曲目和播放状态。",
+                [],
+                [],
+                lambda a: ops.media_now(),
+            ),
+            T(
+                "self.system.now",
+                "获取当前日期和时间。用户问「现在几点」「今天几号」时调用。",
+                [],
+                [],
+                lambda a: ops.now_text(),
+            ),
+            T(
+                "self.system.battery",
+                "读取电池剩余电量。台式机没有电池，会如实告诉你。",
+                [],
+                [],
+                lambda a: ops.battery(),
+            ),
+            T(
+                "self.system.set_alarm",
+                "设置闹钟。用户说「明天七点叫我」时调用。hour 用 24 小时制。",
+                [
+                    ("hour", "integer", "小时 0-23"),
+                    ("minute", "integer", "分钟 0-59"),
+                    ("label", "string", "可选，闹钟备注"),
+                ],
+                ["hour", "minute"],
+                lambda a: ops.set_alarm(_int(a, "hour", 7), _int(a, "minute", 0), _str(a, "label")),
+            ),
+            T(
+                "self.get_device_status",
+                "读取设备当前状态：主机名、音量、屏幕亮度、电量与充电、网络、开机时长。"
+                "用户问「现在音量多少」「还有多少电」「连的什么网」时用它；"
+                "要调音量或者亮度但不知道当前值，也先查一次。",
+                [],
+                [],
+                lambda a: ops.device_status(),
+            ),
+            T(
+                "self.web.open",
+                "打开网页，或者用浏览器搜索一个关键词。用户说「搜一下 xxx」「打开 xxx 网站」时调用。",
+                [("query", "string", "要搜索的关键词，或者完整网址")],
+                ["query"],
+                lambda a: self._open_web(_str(a, "query")),
+            ),
+            T(
+                "self.screen.capture",
+                "截一张当前屏幕，让云端看图回答问题。用户说「你看看这个界面」「屏幕上写的什么」"
+                "「帮我看看这个报错」这类需要「看屏幕」的请求时调用。"
+                "question 传用户想问的那句话。调用前不用解释，直接截。",
+                [("question", "string", "关于这张截图想问的问题，例如 屏幕上写了什么")],
+                ["question"],
+                lambda a: self._capture(_str(a, "question", "这张截图里有什么")),
+            ),
+            T(
+                "self.camera.take_photo",
+                "用摄像头拍一张照片，让云端看图回答问题。用户说「你看看这是什么」"
+                "「帮我看看这个字写的什么」「前面是什么」这类需要「看」的请求时调用。"
+                "question 传用户想问的那句话，比如「这是什么」。调用前不用解释，直接拍。",
+                [("question", "string", "关于这张照片想问的问题，例如 这是什么、这是什么牌子")],
+                ["question"],
+                lambda a: self._photo(_str(a, "question", "这是什么")),
+            ),
+            T(
+                "self.express.query",
+                "查快递到哪了。用户说「我快递到哪了」「查一下这个单号」「包裹到了没」时调用。\n"
+                "必须知道运单号，**并且要问清是哪家快递**（顺丰/中通/圆通/申通/韵达/极兔/京东/EMS/德邦…）。\n"
+                "顺丰和京东还要收件人手机号后四位，填在 phone_tail 里。\n"
+                "用户只报手机号、没有单号时**查不了**——接口不提供手机号反查，"
+                "要如实告诉用户「需要单号」，不要说在查、也不要编。\n"
+                "detail 为 true 时返回完整轨迹（用户说「念一下详细轨迹」才用），默认只给最新一条。",
+                [
+                    ("code", "string", "运单号，字母数字，可以带空格"),
+                    ("shipper", "string", "快递公司，例如 顺丰、中通、SF；不知道就先问用户"),
+                    ("phone_tail", "string", "可选，收件人手机号后四位，顺丰和京东必填"),
+                    ("detail", "boolean", "是否返回完整轨迹，默认 false"),
+                ],
+                ["code", "shipper"],
+                lambda a: ops.query_express(
+                    _str(a, "code"),
+                    _str(a, "shipper"),
+                    _str(a, "phone_tail"),
+                    _bool(a, "detail"),
+                    self.prefs.express_ebusiness_id,
+                    self.prefs.express_app_key,
+                ),
+            ),
+        ]
+
+    # ------------------------------------------------------------------ 实现
+
+    def _launch(self, name: str) -> str:
+        self.on_leave_ui()
+        return ops.launch_app(name)
+
+    def _open_web(self, query: str) -> str:
+        self.on_leave_ui()
+        return ops.open_web(query)
+
+    def _capture(self, question: str) -> str:
+        jpeg, note = ops.screenshot()
+        if jpeg is None:
+            return note
+        return self._explain(jpeg, question, note)
+
+    def _photo(self, question: str) -> str:
+        jpeg, note = ops.take_photo()
+        if jpeg is None:
+            return note
+        return self._explain(jpeg, question, note)
+
+    def _explain(self, jpeg: bytes, question: str, note: str) -> str:
+        answer = self.vision.explain(jpeg, question or "这是什么")
+        if not answer:
+            return (
+                f"{note}，但识图服务没给结果。"
+                "检查一下配置里的 vision_base_url / vision_api_key / vision_model，"
+                "或者看云端有没有下发 vision 服务。"
+            )
+        return answer
+
+    # ------------------------------------------------------------------ 杂项
+
+    def tool_names(self) -> list[str]:
+        return [t.name for t in self.tools]
+
+    def run_for_debug(self, name: str, args: dict[str, Any] | None = None) -> str:
+        """跳过 JSON-RPC 直接跑一次工具，给命令行自检用。"""
+        tool = next((t for t in self.tools if t.name == name), None)
+        if tool is None:
+            return f"没有这个工具: {name}"
+        try:
+            return tool.run(args or {})
+        except Exception as exc:
+            return f"工具执行失败：{exc}"
+
+    def close(self) -> None:
+        self.vision.close()
