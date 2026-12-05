@@ -151,8 +151,13 @@ if [ -n "$CARD" ] && command -v amixer >/dev/null; then
   amixer -c "$CARD" sset "Auto Gain Control" off >/dev/null 2>&1 && ok "已关闭 Auto Gain Control"
   # 存进 /var/lib/alsa/asound.state，重启后由 alsa-restore 恢复
   alsactl store >/dev/null 2>&1 && ok "音量已持久化（alsactl store）"
-  echo "    若底噪大到老误唤醒，把采集增益降到 70~80%："
-  echo "      amixer -c $CARD sset Mic capture 80% && alsactl store"
+  # 采集增益别为了「压回声」降下来：回声误判靠 barge_any_speech=false
+  # 和 barge.py 的 HOT_BOOST_DB 解决，降增益只会让真人声唤不醒。
+  # 实测 100%→70% 差 7.45dB，用喇叭播放的 TTS 做回环仍能命中，
+  # 但真人说话就唤不醒了 —— 验证必须用真人声，不能只用喇叭回环。
+  echo "    采集增益保持 100%。若底噪大到老误唤醒，先改 barge_any_speech，"
+  echo "    真要降增益最多到 85%，降完务必用真人声验证还能唤醒："
+  echo "      amixer -c $CARD sset Mic capture 85% && alsactl store"
 else
   warn "跳过（没有声卡或没有 amixer）"
 fi
