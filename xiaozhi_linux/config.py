@@ -206,6 +206,22 @@ class Prefs:
         self.set("continuous_chat", bool(value))
 
     @property
+    def listen_timeout(self) -> float:
+        """一轮说完之后等用户开口的秒数，超了就收回待命。
+
+        10 秒对真人太紧：听完一段回答、想一下、再开口，很容易就超了，
+        体验就是「聊两句它就不理我了」。默认给 30 秒。
+        """
+        v = self.get("listen_timeout_s")
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return 30.0
+        return max(5.0, min(float(v), 180.0))
+
+    @listen_timeout.setter
+    def listen_timeout(self, value: float) -> None:
+        self.set("listen_timeout_s", max(5.0, min(float(value), 180.0)))
+
+    @property
     def barge_in(self) -> bool:
         """播报中能不能打断。"""
         return self._bool("barge_in", True)

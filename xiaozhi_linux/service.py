@@ -53,8 +53,8 @@ class State(enum.Enum):
 
 # 一场连续对话的静默上限：最后一句之后晾这么久就回待命
 SESSION_IDLE_S = 90.0
-# 一次等用户开口的时间，超过就当人走了
-LISTEN_TIMEOUT_S = 10.0
+# 一次等用户开口的时间，超过就当人走了（可用 config 的 listen_timeout_s 改）
+LISTEN_TIMEOUT_S = 30.0
 # 一次打断之后先压这么久，别让同一句的尾音连着顶好几次
 BARGE_COOLDOWN_S = 1.0
 # TTS 说完之后按住判定器这么久：喇叭余响 + 房间混响
@@ -131,13 +131,21 @@ class AssistantService(Listener):
         self.detail = text
         self._cancel_timer("watchdog")
         if next_state is State.LISTENING:
-            # 连续对话会一轮接一轮地等，等太久没意义；10 秒没开口就退回去。
+            # 连续对话会一轮接一轮地等，等太久没意义；超时没开口就退回去。
             # 通话模式是「一直挂着」，人不说话是正常的，不能一沉默就挂断。
             if not self.in_call:
-                self._timer("watchdog", LISTEN_TIMEOUT_S, self._watchdog)
+                self._timer("watchdog", self._listen_timeout(), self._watchdog)
         elif next_state is State.THINKING:
             self._timer("watchdog", 12.0, self._watchdog)
         self._emit("state", text)
+
+    def _listen_timeout(self) -> float:
+        """等用户开口的秒数。配置里写了就用配置，否则用默认。"""
+        try:
+            v = float(self.prefs.listen_timeout)
+        except Exception:
+            return LISTEN_TIMEOUT_S
+        return v if v > 0 else LISTEN_TIMEOUT_S
 
     def _timer(self, name: str, delay: float, fn: Callable[[], None]) -> None:
         self._cancel_timer(name)
@@ -964,9 +972,10 @@ class AssistantService(Listener):
     def _watchdog(self) -> None:
         """卡住时的兜底：没人说话、或者云端不回，自己退回来，别把麦克风一直占着。"""
         if self.state is State.LISTENING:
-            _LOG.info("看门狗：一直没人说话，收工")
-            # 沉默就是这场对话结束了，别再续听
-            self._session_until = 0.0
+            _LOG.info("看门狗：等了半天没人开口，先收回待命")
+            # 这里只收回麦克风，不清 _session_until：会话窗口（90 秒）还没过，
+            # 用户接着喊一声唤醒词就还在同一场对话里。清零的话 90 秒的窗口
+            # 形同虚设，晾 10 秒就得从头再来。
             asyncio.create_task(self.stop_talking())
             self._set_state(State.READY, self._ready_text())
             self._schedule_wake(0.4)
