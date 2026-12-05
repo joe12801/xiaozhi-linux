@@ -186,13 +186,100 @@ class TestMusicPlayer(unittest.TestCase):
             p._index = 0
         self.assertFalse(p.previous())
 
-    def test_previous_rewinds_two(self) -> None:
+    def test_previous_rewinds_one(self) -> None:
+        """下标现在指向「正在放的那首」，上一首就是 -1。"""
         p, _ = self._player()
         with p._lock:
             p._queue = [Song("a"), Song("b"), Song("c")]
             p._index = 2
         self.assertTrue(p.previous())
-        self.assertEqual(p._index, 0)
+        self.assertEqual(p._index, 1)
+
+    def test_next_at_last_keeps_playing(self) -> None:
+        """已经是最后一首：返回 False，但不能把当前这首掐掉。"""
+        p, _ = self._player()
+        with p._lock:
+            p._queue = [Song("a"), Song("b")]
+            p._index = 1
+        self.assertFalse(p.next())
+        self.assertFalse(p._skip.is_set())
+
+    def test_pause_keeps_queue_and_resume_restarts(self) -> None:
+        """让出喇叭给对话：队列和位置得留着，说完能接回去。"""
+        p, _ = self._player()
+        with p._lock:
+            p._queue = [Song("a"), Song("b")]
+            p._index = 1
+            p._current = Song("a")
+        p._paused = True
+        self.assertTrue(p.is_paused)
+        self.assertTrue(p.is_active)
+        self.assertFalse(p.is_playing)
+        self.assertIn("已暂停", p.status())
+        with mock.patch.object(p.client, "resolve", side_effect=MusicServerError("连不上")):
+            self.assertTrue(p.resume())
+            if p._thread is not None:
+                p._thread.join(timeout=3.0)
+        self.assertFalse(p.is_paused)
+        # 从暂停时的那一首（第 2 首）接着走，而不是从头再来
+        self.assertEqual(p._index, 2)
+
+    def test_pause_halts_playing_thread(self) -> None:
+        p, _ = self._player()
+        with mock.patch.object(p.client, "resolve", side_effect=MusicServerError("连不上")):
+            p.play([Song("a"), Song("b")])
+            p.pause()
+        self.assertFalse(p.is_playing)
+        self.assertEqual(len(p._queue), 2, "暂停不能把队列丢掉")
+        self.assertGreaterEqual(p._index, 0)
+
+    def test_resume_without_queue_is_noop(self) -> None:
+        p, _ = self._player()
+        self.assertFalse(p.resume())
+        self.assertFalse(p.is_paused)
+
+    def test_stop_clears_paused(self) -> None:
+        p, _ = self._player()
+        p._paused = True
+        p.stop()
+        self.assertFalse(p.is_paused)
+        self.assertFalse(p.is_active)
+
+    def test_next_works_while_paused(self) -> None:
+        """用户喊我之后说「下一首」：暂停状态下也要能切。"""
+        p, _ = self._player()
+        with p._lock:
+            p._queue = [Song("a"), Song("b")]
+            p._index = 0
+        p._paused = True
+        self.assertTrue(p.next())
+        self.assertEqual(p._index, 1)
+
+    def test_halt_kills_decoder(self) -> None:
+        """线程阻塞在 ffmpeg 的 read() 上：停的时候得先把进程杀掉。"""
+        p, _ = self._player()
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        with p._lock:
+            p._proc = proc
+        p._halt()
+        proc.kill.assert_called_once()
+        self.assertIsNone(p._proc)
+
+    def test_play_one_aborts_output_when_halted(self) -> None:
+        """被叫停时不能 drain：不然音乐会拖着一截尾巴占住声卡。"""
+        p, b = self._player()
+        res = Resolved(song=Song("x"), audio_url="http://x/a.mp3")
+        pcm = (np.ones(4800, dtype=np.int16) * 100).tobytes()
+        proc = mock.MagicMock()
+        proc.stdout.read.side_effect = [pcm, b""]
+        proc.poll.return_value = 0
+        p._stop.set()
+        with mock.patch.object(p.client, "resolve", return_value=res), mock.patch.object(
+            p, "_spawn_decoder", return_value=proc
+        ):
+            p._play_one(Song("x"))
+        self.assertEqual(b.drained, 0)
 
     def test_play_one_skips_when_resolve_fails(self) -> None:
         p, b = self._player()

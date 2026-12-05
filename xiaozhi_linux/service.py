@@ -114,6 +114,9 @@ class AssistantService(Listener):
         self._last_barge_at = 0.0
         self._pending_preroll: np.ndarray | None = None
         self._preroll_at = 0.0
+        # 音乐在放的时候云端还会补一句「好的，正在播放…」，这句不出声，
+        # 免得设备自己的确认语把刚开的音乐掐掉。
+        self._tts_muted = False
 
         self._record_task: asyncio.Task | None = None
         self._timers: dict[str, asyncio.TimerHandle] = {}
@@ -306,6 +309,8 @@ class AssistantService(Listener):
         """开一轮收音。"""
         if self.state is State.ASLEEP:
             await self.wake_up()
+        # 要听用户说话了：音乐先让出喇叭，队列留着，这轮说完再接着放
+        self._pause_music("要听用户说话")
         # 正在想/正在说的时候再按麦克风，等于打断这一轮，直接开新的
         if self.state in (State.THINKING, State.SPEAKING):
             await self.interrupt()
@@ -441,8 +446,11 @@ class AssistantService(Listener):
         self._auto_turn = False
         self._session_until = 0.0
         self._pending_preroll = None
+        self._tts_muted = False
         self._stop_barge_watch()
         self.greeter.stop()
+        # 说了再见就是不想再听它出声了，音乐也一起收掉
+        self._stop_music("用户说了再见")
         if self.in_call:
             await self.end_call("退出")
         self._cancel_timer("wake")
@@ -628,8 +636,8 @@ class AssistantService(Listener):
     async def _on_wake_word(self, keyword: str) -> None:
         _LOG.info("唤醒词命中: %s", keyword)
         self._kws = None
-        # 音乐和对话抢同一块声卡：用户喊我了，音乐先让路
-        self._stop_music("唤醒词")
+        # 音乐和对话抢同一块声卡：用户喊我了，音乐先暂停，说完再接着放
+        self._pause_music("唤醒词")
         if self.state is not State.READY:
             return
         await self._wake_listen()
@@ -675,8 +683,26 @@ class AssistantService(Listener):
             _LOG.warning("收掉 TTS 出错: %s", exc)
         _LOG.info("音乐开播，已让出 TTS")
 
-    def _stop_music(self, why: str) -> None:
+    def _pause_music(self, why: str) -> None:
+        """用户要说话了：音乐先让出喇叭，队列留着，这轮说完再接着放。"""
         if not self.music.is_playing:
+            return
+        _LOG.info("音乐先暂停（%s）", why)
+        self.music.pause()
+
+    def _resume_music(self, why: str) -> None:
+        """这轮说完了：把暂停的音乐接回去，并且不要再自动开麦。"""
+        if not self.music.is_paused:
+            return
+        _LOG.info("音乐接着放（%s）", why)
+        self.music.resume()
+        # 音乐在放的时候不能接着听：麦克风会把喇叭里的歌录回去，
+        # 云端听到一堆歌词又要回话，回话又抢声卡，转成死循环。
+        self._session_until = 0.0
+        self._schedule_wake(0.6)
+
+    def _stop_music(self, why: str) -> None:
+        if not self.music.is_active:
             return
         _LOG.info("停掉音乐（%s）", why)
         self.music.stop()
@@ -839,8 +865,14 @@ class AssistantService(Listener):
         if self.state is State.ASLEEP:
             _LOG.info("tts start 但已退出，丢掉")
             return
-        # 音乐正在放，云端又开口了：音乐让路，不然两边混在一起谁也听不清
-        self._stop_music("云端要说话")
+        # 音乐正在放：云端这句多半是「好的，正在播放《晴天》」这种确认语。
+        # 声卡只有一块，让它出声就等于把刚开的音乐掐掉——用户听到的就是
+        # 「歌刚响一声就被自己的回话打断」。所以这一整句静音丢掉，音乐继续。
+        if self.music.is_playing:
+            self._tts_muted = True
+            _LOG.info("音乐在放，云端这句 TTS 静音丢掉（不让音乐让路）")
+            return
+        self._tts_muted = False
         # 云端已经开口了，上行就别再占着麦克风，让给打断监听
         if self._listening:
             self._listening = False
@@ -858,11 +890,24 @@ class AssistantService(Listener):
     def on_tts_audio(self, pcm: np.ndarray) -> None:
         if self.state is State.ASLEEP:
             return
+        # 音乐抢到声卡之后才到的音频帧：一律丢掉，别让它把音乐顶掉
+        if self._tts_muted or self.music.is_playing:
+            return
         self.player.write(pcm)
 
     def on_tts_stop(self) -> None:
         if self.state is State.ASLEEP:
             _LOG.info("tts stop 但已退出，忽略")
+            return
+        if self._tts_muted:
+            # 这一整句都没出声，状态机也没进「在说」，别把它当成一轮对话的收尾
+            self._tts_muted = False
+            _LOG.info("静音的那句 TTS 结束，音乐继续")
+            self._stop_barge_watch()
+            if self.state in (State.SPEAKING, State.THINKING):
+                self._set_state(State.READY, self._ready_text())
+            self._session_until = 0.0
+            self._schedule_wake(0.6)
             return
         self._stop_barge_watch()
         # 这里必须是 finish() 不是 stop()：stop() 会把缓冲里还没播出去的
@@ -878,6 +923,16 @@ class AssistantService(Listener):
         if self.state not in (State.SPEAKING, State.THINKING):
             return
         self._set_state(State.READY, self._ready_text())
+
+        # 这轮说话之前音乐是暂停着的：说完了接回去，别让用户重新点一次歌
+        if self.music.is_paused:
+            self._resume_music("这轮说完了")
+            return
+        # 音乐正在放（工具刚点的歌）：不要接着开麦，麦克风会把歌录回去
+        if self.music.is_playing:
+            self._session_until = 0.0
+            self._schedule_wake(0.6)
+            return
 
         # 通话模式：设备没关过，直接接着听，不用等那 600 ms。
         # 但要留出一点余响时间，不然刚开麦就录到自己的尾音，云端会当成新问题再答一遍。
@@ -899,6 +954,9 @@ class AssistantService(Listener):
 
     async def _continue_after_tts(self) -> None:
         if self.state is not State.READY:
+            return
+        # 音乐在放就别开麦：录回去的全是歌词，云端会当成新问题再答一遍
+        if self.music.is_playing:
             return
         if not await self.start_talking("auto"):
             self._session_until = 0.0
@@ -923,6 +981,10 @@ class AssistantService(Listener):
         """云端主动推的一条语音提醒，设备闲着的时候才会来。"""
         if self.state is not State.READY or self._notifying:
             _LOG.info("提醒跳过：state=%s notifying=%s", self.state.name, self._notifying)
+            return
+        # 音乐在放就别插一条提醒进来：两边抢同一块声卡，只会把歌掐掉
+        if self.music.is_active:
+            _LOG.info("提醒跳过：音乐正在放")
             return
         self._notifying = True
         # 播提醒的时候不能同时听唤醒词，不然自己念到「小智」会把自己叫醒
@@ -952,6 +1014,7 @@ class AssistantService(Listener):
         self._listening = False
         self._auto_turn = False
         self._session_until = 0.0
+        self._tts_muted = False
         self.recorder.stop()
         self.player.stop()
         self._stop_barge_watch()
@@ -963,6 +1026,8 @@ class AssistantService(Listener):
         if self.state in (State.SPEAKING, State.THINKING, State.LISTENING):
             self._set_state(State.READY, self._ready_text())
             self._schedule_wake(0.6)
+        # 云端没回话就收尾了：音乐别卡在暂停上
+        self._resume_music("云端收尾")
 
     async def _drop_call_audio(self) -> None:
         """连接没了就别再占着麦克风：通话静默收掉，不往已经断掉的 socket 上发东西。"""
@@ -988,6 +1053,7 @@ class AssistantService(Listener):
             return
         self._listening = False
         self._session_until = 0.0
+        self._tts_muted = False
         self.recorder.stop()
         self.player.stop()
         self.greeter.stop()
@@ -995,6 +1061,8 @@ class AssistantService(Listener):
         self._stop_wake()
         self._stop_barge_watch()
         asyncio.create_task(self._drop_call_audio())
+        # 连接断了不代表歌不能听：音乐是本地在放，暂停着的接回去接着放
+        self._resume_music("连接断了")
         # 已经退出了：连不连都无所谓，别把状态改成出错又自己重连
         if self.state is State.ASLEEP:
             return
@@ -1014,6 +1082,8 @@ class AssistantService(Listener):
             asyncio.create_task(self.stop_talking())
             self._set_state(State.READY, self._ready_text())
             self._schedule_wake(0.4)
+            # 喊了我却没说话：音乐没必要一直停着
+            self._resume_music("用户没开口")
         elif self.state is State.THINKING:
             _LOG.info("看门狗：云端 12 秒没回，撤回待命")
             asyncio.create_task(self._watchdog_thinking())
@@ -1026,6 +1096,8 @@ class AssistantService(Listener):
             _LOG.info("看门狗：连接已经死了，马上重连")
             self._set_state(State.ERROR, "连接断了，正在重连")
             self._schedule_reconnect()
+        # 云端没回话：音乐别卡在暂停上
+        self._resume_music("云端没回话")
 
     # ------------------------------------------------------------------ 关闭
 

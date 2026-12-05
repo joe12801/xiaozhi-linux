@@ -167,6 +167,7 @@ class MusicPlayer:
         self.backend = backend
         self.client = client
         self._queue: list[Song] = []
+        # 当前这首在队列里的下标；-1 表示还没开始
         self._index = -1
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -174,6 +175,10 @@ class MusicPlayer:
         self._thread: threading.Thread | None = None
         self._current: Song | None = None
         self._started_at = 0.0
+        # 正在跑的 ffmpeg：stop()/pause() 要靠它把阻塞在 read() 里的线程叫醒
+        self._proc: subprocess.Popen | None = None
+        # 让出过喇叭（用户喊我说话）但队列还在：说完了要能接着放
+        self._paused = False
         self._on_change: Callable[[str], None] | None = None
 
     # ------------------------------------------------------------------ 状态
@@ -182,6 +187,16 @@ class MusicPlayer:
     def is_playing(self) -> bool:
         t = self._thread
         return t is not None and t.is_alive()
+
+    @property
+    def is_paused(self) -> bool:
+        """队列还在、只是让出了喇叭。"""
+        return self._paused and not self.is_playing
+
+    @property
+    def is_active(self) -> bool:
+        """正在放，或者暂停着等说话说完。"""
+        return self.is_playing or self.is_paused
 
     @property
     def current(self) -> Song | None:
@@ -205,8 +220,10 @@ class MusicPlayer:
             cur = self._current
             total = len(self._queue)
             idx = self._index + 1
-        if cur is None or not self.is_playing:
+        if cur is None or not self.is_active:
             return "当前没有在放音乐"
+        if self.is_paused:
+            return f"已暂停：{cur.label()}（队列第 {idx}/{total} 首）"
         return f"正在播放：{cur.label()}（队列第 {idx}/{total} 首）"
 
     # ------------------------------------------------------------------ 控制
@@ -218,7 +235,30 @@ class MusicPlayer:
         self.stop()
         with self._lock:
             self._queue = list(songs)
-            self._index = -1
+            self._index = 0
+        return self._spawn()
+
+    def resume(self) -> bool:
+        """暂停之后接着放（当前这首从头再来，我们没有做 seek）。"""
+        if self.is_playing:
+            return True
+        with self._lock:
+            if not self._queue or self._index < 0 or self._index >= len(self._queue):
+                self._paused = False
+                return False
+        self._paused = False
+        _LOG.info("音乐继续播放")
+        return self._spawn()
+
+    def pause(self) -> None:
+        """让出喇叭给对话，队列和位置留着。幂等。"""
+        if not self.is_playing:
+            return
+        self._paused = True
+        self._halt()
+        _LOG.info("音乐已暂停，等这轮说完再放")
+
+    def _spawn(self) -> bool:
         self._stop.clear()
         self._skip.clear()
         t = threading.Thread(target=self._run, name="music-play", daemon=True)
@@ -226,11 +266,16 @@ class MusicPlayer:
         t.start()
         return True
 
-    def stop(self) -> None:
-        """停掉播放并放掉声卡。幂等。"""
+    def _halt(self) -> None:
+        """停掉播放线程并放掉声卡。队列留不留由调用方决定。"""
         self._stop.set()
         self._skip.set()
         t, self._thread = self._thread, None
+        # 线程多半阻塞在 ffmpeg 的 stdout.read() 上，光置位它醒不过来，先把进程杀了
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc is not None:
+            self._kill(proc)
         if t is not None and t.is_alive() and t is not threading.current_thread():
             t.join(timeout=3.0)
         # 线程可能卡在等网络：声卡得我们自己收回来，不然下一句 TTS 抢不到
@@ -238,6 +283,11 @@ class MusicPlayer:
             self.backend.abort_output()
         except Exception as exc:
             _LOG.warning("收回声卡出错: %s", exc)
+
+    def stop(self) -> None:
+        """停掉播放、丢掉队列。幂等。"""
+        self._paused = False
+        self._halt()
         with self._lock:
             self._current = None
             self._queue = []
@@ -246,21 +296,20 @@ class MusicPlayer:
         self._skip.clear()
 
     def next(self) -> bool:
-        """切到下一首。队列播完就停。"""
+        """切到下一首。已经在最后一首就返回 False，当前这首继续放。"""
         with self._lock:
             if not self._queue or self._index + 1 >= len(self._queue):
-                self._skip.set()
                 return False
+            self._index += 1
         self._skip.set()
         return True
 
     def previous(self) -> bool:
+        """回到上一首。已经是第一首就返回 False。"""
         with self._lock:
             if self._index <= 0:
-                self._skip.set()
                 return False
-            # _run 里每首开头会 +1，这里先退两格
-            self._index -= 2
+            self._index -= 1
         self._skip.set()
         return True
 
@@ -272,9 +321,12 @@ class MusicPlayer:
         except Exception as exc:
             _LOG.warning("音乐播放线程异常: %s", exc)
         finally:
-            with self._lock:
-                self._current = None
-            self._emit("音乐播完了")
+            # 被 stop()/pause() 掐掉的不算「播完」：暂停时还要留着当前这首，
+            # 状态查询和续播都得靠它。
+            if not self._stop.is_set():
+                with self._lock:
+                    self._current = None
+                self._emit("音乐播完了")
             try:
                 self.backend.close_output()
             except Exception:
@@ -283,12 +335,15 @@ class MusicPlayer:
     def _loop(self) -> None:
         while not self._stop.is_set():
             with self._lock:
-                if self._index + 1 >= len(self._queue):
+                if self._index >= len(self._queue):
                     return
-                self._index += 1
                 song = self._queue[self._index]
             self._skip.clear()
             self._play_one(song)
+            with self._lock:
+                # next()/previous() 已经把下标改好了；自然播完才往后走一格
+                if not self._skip.is_set():
+                    self._index += 1
 
     def _play_one(self, song: Song) -> None:
         try:
@@ -315,6 +370,8 @@ class MusicPlayer:
         if proc is None:
             self._emit(f"《{song.title}》解码起不来")
             return
+        with self._lock:
+            self._proc = proc
 
         opened = False
         try:
@@ -332,11 +389,18 @@ class MusicPlayer:
                     opened = True
                 self.backend.write(pcm)
         finally:
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
             self._kill(proc)
             if opened:
                 try:
-                    # 放完缓冲再关，不然最后一句会被吃掉
-                    self.backend.drain_output(timeout=2.0)
+                    if self._stop.is_set() or self._skip.is_set():
+                        # 被叫停：立刻收声，别把尾巴放完才让位
+                        self.backend.abort_output()
+                    else:
+                        # 放完缓冲再关，不然最后一句会被吃掉
+                        self.backend.drain_output(timeout=2.0)
                 except Exception as exc:
                     _LOG.warning("收尾出错: %s", exc)
 
@@ -376,16 +440,17 @@ class MusicPlayer:
 
     @staticmethod
     def _kill(proc: subprocess.Popen) -> None:
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-        except Exception:
-            pass
+        """先杀进程再关管道：反过来会让阻塞在 read() 里的线程拿到脏数据。"""
         if proc.poll() is None:
             try:
                 proc.kill()
             except Exception:
                 pass
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
         try:
             proc.wait(timeout=2.0)
         except Exception:

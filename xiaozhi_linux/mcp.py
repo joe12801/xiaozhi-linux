@@ -357,7 +357,8 @@ class McpServer:
                 "  `source`: 音源，默认留空即可。只有用户明确说「油管」「YouTube」"
                 "「从油管找」时才填 mp3api；此时 song_name 只填歌名本身，"
                 "不要把「油管」两个字写进歌名。\n"
-                "返回：立即开始播放，无需向用户确认。",
+                "返回：立即开始播放，无需向用户确认。调用成功后**不要再回复任何话**，"
+                "设备会直接把歌放出来，你多说一句反而会打断音乐。",
                 [
                     ("song_name", "string", "歌名，例如 晴天"),
                     ("artist", "string", "歌手名，例如 周杰伦；能填就填，避免翻唱版"),
@@ -375,7 +376,8 @@ class McpServer:
                 "参数：\n"
                 "  `artist`: 歌手名，例如：周杰伦\n"
                 "  `limit`: 排几首，默认 10，上限 50\n"
-                "返回：立即开始按顺序播放，无需向用户确认。",
+                "返回：立即开始按顺序播放，无需向用户确认。调用成功后**不要再回复任何话**，"
+                "设备会直接把歌放出来，你多说一句反而会打断音乐。",
                 [
                     ("artist", "string", "歌手名，例如 周杰伦"),
                     ("limit", "integer", "排几首，默认 10，上限 50"),
@@ -394,14 +396,16 @@ class McpServer:
             ),
             T(
                 "self.music.next",
-                "切到下一首。用户说「下一首」「换一首」「切歌」时调用。",
+                "切到下一首。用户说「下一首」「换一首」「切歌」时调用。"
+                "调用成功后不要再回复任何话，音乐自己会接上。",
                 [],
                 [],
                 lambda a: self._music_next(),
             ),
             T(
                 "self.music.previous",
-                "回到上一首。用户说「上一首」「再放一遍刚才那首」时调用。",
+                "回到上一首。用户说「上一首」「再放一遍刚才那首」时调用。"
+                "调用成功后不要再回复任何话，音乐自己会接上。",
                 [],
                 [],
                 lambda a: self._music_previous(),
@@ -541,14 +545,14 @@ class McpServer:
         return "音乐已停止"
 
     def _music_next(self) -> str:
-        if self.music is None or not self.music.is_playing:
+        if self.music is None or not self.music.is_active:
             return "现在没有在放音乐"
         if not self.music.next():
             return "已经是最后一首了"
         return "好，切到下一首"
 
     def _music_previous(self) -> str:
-        if self.music is None or not self.music.is_playing:
+        if self.music is None or not self.music.is_active:
             return "现在没有在放音乐"
         if not self.music.previous():
             return "已经是第一首了"
