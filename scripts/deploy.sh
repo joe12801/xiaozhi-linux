@@ -265,12 +265,23 @@ Type=simple
 User=$USER
 WorkingDirectory=$INSTALL_DIR
 Environment=PYTHONPATH=$INSTALL_DIR
-ExecStart=$INSTALL_DIR/.venv/bin/python -m xiaozhi_linux
+ExecStart=$INSTALL_DIR/.venv/bin/python -u -m xiaozhi_linux --log-level INFO
 Restart=always
 RestartSec=5
+
+# 声卡是独占的：非正常退出后残留的 arecord/aplay 会让下次启动抢不到设备。
+# 这两行保证重启前一定把声卡交还干净。
+ExecStopPost=/bin/sh -c 'pkill -f "arecord|aplay" 2>/dev/null; exit 0'
+
+# 日志固定落盘到 /var/log —— 放 /tmp 的话设备一重启就没了，事后没法查。
+StandardOutput=append:/var/log/xiaozhi.log
+StandardError=append:/var/log/xiaozhi.log
 
 [Install]
 WantedBy=multi-user.target
 UNIT
     sudo systemctl enable --now xiaozhi
+
+  查看日志:
+    sudo tail -f /var/log/xiaozhi.log
 EOF
