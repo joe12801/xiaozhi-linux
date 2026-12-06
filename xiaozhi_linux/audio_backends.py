@@ -155,6 +155,13 @@ class PulseBackend(AudioBackend):
     def __init__(self, input_device: str = "", output_device: str = "") -> None:
         self.input_device = input_device
         self.output_device = output_device
+        # 软件输入增益。硬件增益到顶还不够时用它补，默认 1.0 即不放大。
+        try:
+            self.input_gain = float(os.environ.get("XIAOZHI_INPUT_GAIN", "") or 1.0)
+        except ValueError:
+            self.input_gain = 1.0
+        if self.input_gain <= 0:
+            self.input_gain = 1.0
         self._in_proc: subprocess.Popen | None = None
         self._out_proc: subprocess.Popen | None = None
         self._out_rate = 0
@@ -196,22 +203,56 @@ class PulseBackend(AudioBackend):
             return False
         self._in_rate = rate
         self._buf = b""
-        _LOG.info("pulse 采集已开 rate=%d device=%s", rate, self.input_device or "默认")
+        _LOG.info(
+            "pulse 采集已开 rate=%d device=%s gain=x%g",
+            rate, self.input_device or "默认", self.input_gain,
+        )
         return True
 
     def read_frame(self, frame_samples: int) -> np.ndarray | None:
         proc = self._in_proc
         if proc is None or proc.stdout is None:
+            _LOG.warning(
+                "read_frame: 采集进程是空的 (proc=%s stdout=%s) —— 有人调了 close_input()",
+                proc is not None, proc.stdout is not None if proc else None,
+            )
             return None
         want = frame_samples * BYTES_PER_SAMPLE
+        eof = False
         with self._buf_lock:
             while len(self._buf) < want:
                 chunk = proc.stdout.read(want - len(self._buf))
                 if not chunk:
-                    return None  # 进程没了
+                    eof = True  # parec 退出/被杀
+                    break
                 self._buf += chunk
-            raw, self._buf = self._buf[:want], self._buf[want:]
-        return np.frombuffer(raw, dtype=np.int16).copy()
+            if not eof:
+                raw, self._buf = self._buf[:want], self._buf[want:]
+        if eof:
+            # 自愈：重开一次。不重开的话上层拿到 None 会一直 continue，
+            # 表现为「kws 在听但永远唤不醒」。
+            self._reopen_input()
+            return None
+        out = np.frombuffer(raw, dtype=np.int16).copy()
+        g = self.input_gain
+        if g != 1.0:
+            # clip 保护：大音量时别削成方波
+            out = np.clip(out.astype(np.int32) * g, -32768, 32767).astype(np.int16)
+        return out
+
+    def _reopen_input(self) -> None:
+        """采集进程没了就重开。注意不能在 _buf_lock 内调用（close_input 也拿这把锁）。"""
+        rate = self._in_rate
+        # 两种情况：组件被 stop() 时 close_input() 主动掐断（正常），或 parec
+        # 真的意外退出（异常）。无法在管道这一侧区分，统一重开保证不空转，
+        # 日志用 INFO 免得正常切换也刷 WARNING。
+        _LOG.info("pulse 采集管道结束，重开一次（主动关闭或进程退出）")
+        try:
+            self.close_input()
+        except Exception:
+            pass
+        if rate:
+            self.open_input(rate)
 
     def close_input(self) -> None:
         proc, self._in_proc = self._in_proc, None

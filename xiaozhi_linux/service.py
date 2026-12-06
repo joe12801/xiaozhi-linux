@@ -79,12 +79,17 @@ class AssistantService(Listener):
             prefs.audio_backend, prefs.input_device, prefs.output_device
         )
         self.codec = OpusCodec()
-        self.recorder = Recorder(self.backend)
-        self.player = Player(self.backend)
-        self.greeter = Greeter(self.backend, prefs.models_dir / "greet")
+        # 每个组件各用一份独立后端。它们都要 open/close 同一个通道，共用时会互相
+        # 掐断：close_output() 只丢引用不关进程，而 drain_output() 会关掉当时
+        # _out_proc 的 stdin —— A 的 drain 关掉 B 刚开的 pacat，表现为
+        # 「pacat 写入失败: Broken pipe」（唤醒了但小智不说话）；输入侧同理，
+        # 表现为 parec 反复退出、喊唤醒词没反应。
+        self.recorder = Recorder(self._new_backend())
+        self.player = Player(self._new_backend())
+        self.greeter = Greeter(self._new_backend(), prefs.models_dir / "greet")
         self.ota = OtaClient(prefs)
         self.music = MusicPlayer(
-            self.backend, MusicClient(prefs.music_server, prefs.music_user_id)
+            self._new_backend(), MusicClient(prefs.music_server, prefs.music_user_id)
         )
         self.music.set_on_change(self._on_music_change)
         self.mcp = McpServer(
@@ -605,6 +610,27 @@ class AssistantService(Listener):
 
     # ---------------------------------------------------------------- 唤醒词
 
+    def _new_backend(self):
+        """新建一份独立的音频后端。
+
+        需要独占采集/播放通道的组件（Recorder / Player / Greeter /
+        MusicPlayer / 两路 KwsDetector）各拿一份，**不要**共用 ``self.backend``。
+
+        输入侧：KwsDetector 线程退出时会在 ``finally`` 里 ``close_input()``，而
+        ``stop()`` 的 ``join(timeout=0.9)`` 在线程仍阻塞于 ``read`` 时会超时返回、
+        旧线程继续活着，于是旧线程的 ``finally`` 关掉新线程刚开的 parec。
+
+        输出侧：``close_output()`` 只把引用置 None（不关进程），而
+        ``drain_output()`` 会关掉当时 ``_out_proc`` 的 stdin。Greeter 的应答音
+        (16000Hz) 和 Player 的 TTS(24000Hz) rate 不同会互相 close_output，
+        于是 Greeter 的 drain 关掉 Player 的 pacat，报 Broken pipe。
+
+        组件间的互斥（唤醒时暂停音乐等）由 service 层控制，不靠共用 backend。
+        """
+        return pick_backend(
+            self.prefs.audio_backend, self.prefs.input_device, self.prefs.output_device
+        )
+
     def _schedule_wake(self, delay: float = 0.4) -> None:
         if not self.prefs.wake:
             return
@@ -628,7 +654,7 @@ class AssistantService(Listener):
             _LOG.info("待命唤醒要开麦，先收掉打断监听")
             self._stop_barge_watch()
         d = KwsDetector(
-            self.backend,
+            self._new_backend(),
             self.prefs.models_dir / "kws",
             self.prefs.wake_word,
             lambda kw: self._call_soon(lambda: asyncio.create_task(self._on_wake_word(kw))),
@@ -754,7 +780,7 @@ class AssistantService(Listener):
             _LOG.warning("人声打断起不来，退回关键词打断")
 
         k = KwsDetector(
-            self.backend,
+            self._new_backend(),
             self.prefs.models_dir / "kws",
             self.prefs.wake_word,
             lambda kw: self._call_soon(lambda: asyncio.create_task(self._on_barge_word(kw))),

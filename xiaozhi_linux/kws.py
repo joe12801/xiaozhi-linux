@@ -241,12 +241,18 @@ class KwsDetector:
                 or self.wake_word,
             )
 
+            misses = 0
             while self._running:
                 chunk = self.backend.read_frame(FRAME)
                 if chunk is None:
                     if not self._running:
                         break
+                    misses += 1
+                    if misses > 300:
+                        _LOG.warning("kws: 连续 %d 次读不到音频，放弃本轮", misses)
+                        break
                     continue
+                misses = 0
                 _accept(stream, chunk.astype(np.float32) / 32768.0)
                 _decode_ready(spotter, stream)
                 kw = _result_keyword(spotter, stream)
