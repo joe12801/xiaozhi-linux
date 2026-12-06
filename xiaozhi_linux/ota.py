@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Union
 
 import requests
 
@@ -35,7 +36,9 @@ class Failed:
     message: str
 
 
-Result = NeedActivation | Ready | Failed
+# 用 Union 而非 `|`：模块级赋值在运行时求值，`from __future__ import annotations`
+# 救不了它，而 `X | Y` 要 Python 3.10+（3.9 会 TypeError）。
+Result = Union[NeedActivation, Ready, Failed]
 
 
 class OtaClient:

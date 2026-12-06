@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Union
 
 import numpy as np
 import websockets
@@ -321,4 +321,6 @@ class XiaozhiClient:
 
 
 # 回调既可以是同步方法，也可以是协程；统一包一层
-AsyncOrSync = Callable[..., Awaitable[Any] | Any]
+# 用 Union 而非 `|`：模块级赋值在运行时求值，`from __future__ import annotations`
+# 救不了它，而 `X | Y` 要 Python 3.10+（3.9 会 TypeError）。
+AsyncOrSync = Callable[..., Union[Awaitable[Any], Any]]
